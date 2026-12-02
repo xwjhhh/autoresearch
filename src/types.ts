@@ -165,7 +165,56 @@ export interface Message {
   content: string;
   createdAt: string;
   sources: EvidenceSource[];
+  /** 旧版讨论的上下文范围；Codex 讨论的消息没有这个字段 */
   scope?: "snippets" | "analysis" | "all";
+  /** 研究讨论：Codex 这一轮做过的步骤 */
+  activity?: AgentActivityStep[];
+  /** 研究讨论：这一轮在工作区里改了什么 */
+  workspace?: DiscussionTurnChanges;
+  /** 这一轮被停止或出错 */
+  failed?: boolean;
+}
+
+/** Codex 做的一步：搜索网页、运行命令、改动文件、调用工具。 */
+export interface AgentActivityStep {
+  id: string;
+  kind: "search" | "command" | "file" | "tool" | "question" | "error";
+  text: string;
+  done: boolean;
+  failed?: boolean;
+}
+
+export interface WorkspaceFileChange {
+  path: string;
+  added: number | null;
+  removed: number | null;
+}
+
+export interface DiscussionTurnChanges {
+  /** 这一轮开始前的提交号，可以恢复到这里 */
+  before: string;
+  after: string;
+  files: WorkspaceFileChange[];
+  total: number;
+}
+
+/** 讨论工作区相对初始状态的改动。tracked 为 false 表示机器上没有 Git，不记录改动。 */
+export interface DiscussionWorkspaceStatus {
+  directory: string;
+  exists: boolean;
+  tracked: boolean;
+  changed: number;
+  files: WorkspaceFileChange[];
+}
+
+/** 研究讨论当前这一轮的状态。 */
+export interface DiscussionAgentState {
+  projectId: string;
+  discussionId: string;
+  running: boolean;
+  startedAt: string | null;
+  pendingQuestion: AgentQuestionRequest | null;
+  activity: AgentActivityStep[];
 }
 
 export interface Project {
@@ -183,7 +232,8 @@ export interface Project {
   notes?: ResearchNote[];
 }
 
-export type DiscussionScope = "snippets" | "analysis";
+/** 旧版讨论的上下文范围；"agent" 是现在的 Codex 讨论 */
+export type DiscussionScope = "snippets" | "analysis" | "agent";
 
 export interface DiscussionSummary {
   id: string;
@@ -599,11 +649,19 @@ export interface DesktopBridge {
   readPaper(payload: { projectId: string; paperId: string }): Promise<Uint8Array>;
   saveIdea(payload: { projectId: string; idea: Partial<Idea> }): Promise<Idea>;
   updateIdea(payload: { projectId: string; ideaId: string; status: IdeaStatus; reason?: string }): Promise<Idea>;
-  sendMessage(payload: { projectId: string; discussionId?: string | null; content: string; paperIds: string[]; scope?: DiscussionScope; attachmentIds?: string[] }): Promise<{ answer: string; sources: EvidenceSource[]; discussion: Discussion; discussions: DiscussionSummary[]; papers: Paper[] }>;
+  sendMessage(payload: { projectId: string; discussionId?: string | null; content: string; paperIds: string[]; attachmentIds?: string[] }): Promise<{ answer: string; sources: EvidenceSource[]; discussion: Discussion; discussions: DiscussionSummary[]; papers: Paper[] }>;
   getDiscussion(payload: { projectId: string; discussionId: string }): Promise<Discussion>;
   createDiscussion(payload: { projectId: string; title?: string }): Promise<{ discussion: Discussion; discussions: DiscussionSummary[] }>;
   renameDiscussion(payload: { projectId: string; discussionId: string; title: string }): Promise<{ discussion: Discussion; discussions: DiscussionSummary[] }>;
   deleteDiscussion(payload: { projectId: string; discussionId: string }): Promise<{ discussions: DiscussionSummary[] }>;
+  getDiscussionAgentState(payload: { projectId: string; discussionId: string }): Promise<DiscussionAgentState>;
+  answerDiscussionQuestion(payload: { projectId: string; discussionId: string; requestId: string; answers: Record<string, string> }): Promise<{ discussion: Discussion; discussions: DiscussionSummary[]; state: DiscussionAgentState }>;
+  stopDiscussionAgent(payload: { projectId: string; discussionId: string }): Promise<DiscussionAgentState>;
+  onDiscussionAgentUpdate(callback: (state: DiscussionAgentState) => void): () => void;
+  getDiscussionWorkspace(payload: { projectId: string; discussionId: string }): Promise<DiscussionWorkspaceStatus>;
+  /** 不带 messageId 恢复到初始状态；带上则恢复到那一轮开始之前 */
+  restoreDiscussionWorkspace(payload: { projectId: string; discussionId: string; messageId?: string }): Promise<DiscussionWorkspaceStatus>;
+  openDiscussionWorkspace(payload: { projectId: string; discussionId: string }): Promise<boolean>;
   sendPaperAgentMessage(payload: { projectId: string; paperId: string; content: string; attachmentIds?: string[] }): Promise<{ answer: string; paper: Paper }>;
   getPaperAgentState(payload: { projectId: string; paperId: string }): Promise<PaperAgentState>;
   answerPaperAgentQuestion(payload: { projectId: string; paperId: string; requestId: string; answers: Record<string, string> }): Promise<{ paper: Paper; state: PaperAgentState }>;

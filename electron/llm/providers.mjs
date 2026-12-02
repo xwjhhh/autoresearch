@@ -7,7 +7,7 @@ export const PROTOCOLS = ["chat", "responses"];
 
 export const PROVIDER_PRESETS = [
   { id: "openai", name: "OpenAI", baseUrl: "https://api.openai.com/v1", protocols: ["chat", "responses"], models: ["gpt-4.1", "gpt-4.1-mini"], help: "官方接口，同时支持 Chat Completions 和 Responses，可用于 Agent。" },
-  { id: "deepseek", name: "DeepSeek", baseUrl: "https://api.deepseek.com", protocols: ["chat"], models: ["deepseek-chat", "deepseek-reasoner"], help: "官方接口只支持 Chat Completions，可用于论文分析和讨论，不能直接用于 Agent。" },
+  { id: "deepseek", name: "DeepSeek", baseUrl: "https://api.deepseek.com", protocols: ["chat"], models: ["deepseek-chat", "deepseek-reasoner"], help: "官方接口只支持 Chat Completions，可用于论文分析，不能直接用于 Agent（研究讨论、论文 Codex、实验复现）。" },
   { id: "openrouter", name: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", protocols: ["chat"], models: [], help: "聚合多家模型，模型名形如 openai/gpt-4.1。" },
   { id: "siliconflow", name: "硅基流动", baseUrl: "https://api.siliconflow.cn/v1", protocols: ["chat"], models: [], help: "国内聚合服务，OpenAI 兼容。" },
   { id: "relay", name: "中转站", baseUrl: "", protocols: ["chat"], models: [], help: "填写中转站给你的地址（通常以 /v1 结尾）。如果中转站支持 /v1/responses，勾选 Responses 后可用于 Agent。" },

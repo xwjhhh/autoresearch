@@ -1,6 +1,4 @@
-import { once } from "node:events";
 import { mkdir, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
 import { join } from "node:path";
 import { captureFixture, expect, fixture, launchFixture, test } from "./electron-fixture.mjs";
 
@@ -58,52 +56,34 @@ test("迭代对话可添加文件夹和粘贴图片，附件单独发送后仍�
   } finally { await desktop.app.close(); }
 });
 
-test("讨论把拖进来的文件和图片交给模型，并保存附件记录", async ({ desktop }, info) => {
-  const requests = [];
-  const server = createServer(async (request, response) => {
-    const chunks = [];
-    for await (const chunk of request) chunks.push(chunk);
-    requests.push(JSON.parse(Buffer.concat(chunks)));
-    response.writeHead(200, { "content-type": "application/json" });
-    response.end(JSON.stringify({ choices: [{ message: { content: "已收到表格和截图。" } }] }));
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  try {
-    const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
-    await desktop.page.evaluate(async (url) => {
-      const api = window.autoresearch;
-      const state = await api.saveLlmProvider({ name: "本地附件测试", preset: "custom", baseUrl: url, protocols: ["chat"], models: ["fixture-chat"] });
-      await api.selectLlmModel("active", state.providers.find((provider) => provider.name === "本地附件测试").id, "fixture-chat");
-    }, baseUrl);
-    await desktop.page.getByRole("button", { name: "研究讨论", exact: true }).click();
-    const composer = desktop.page.locator(".ar-chat-compose");
-    await composer.evaluate((node, encoded) => {
-      const dataTransfer = new DataTransfer();
-      const bytes = Uint8Array.from(atob(encoded), (character) => character.charCodeAt(0));
-      dataTransfer.items.add(new File([bytes], "结果.png", { type: "image/png" }));
-      dataTransfer.items.add(new File(["metric,value\naccuracy,0.91\n"], "结果.csv", { type: "text/csv" }));
-      dataTransfer.items.add(new File(["removed"], "移除我.txt"));
-      node.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer }));
-    }, await sampleImage(desktop.page));
-    await composer.getByRole("button", { name: "移除附件 移除我.txt" }).click();
-    await composer.getByRole("textbox", { name: "研究问题" }).fill("对照截图和表格。");
-    await captureFixture(desktop.app, info.outputPath("discussion-attachments.png"));
-    await composer.getByRole("button", { name: "发送消息" }).click();
-    await expect(desktop.page.getByText("已收到表格和截图。", { exact: true })).toBeVisible();
-    expect(requests).toHaveLength(1);
-    const sent = requests[0].messages.at(-1).content;
-    expect(sent.some((part) => part.type === "image_url" && part.image_url.url.startsWith("data:image/png;base64,"))).toBe(true);
-    expect(sent.some((part) => part.text?.includes("accuracy,0.91"))).toBe(true);
-    expect(JSON.stringify(sent)).not.toContain("移除我.txt");
-    const persisted = await desktop.page.evaluate((projectId) => window.autoresearch.getDiscussion({ projectId, discussionId: "disc_001" }), fixture.projectId);
-    expect(persisted.messages[0].attachments.map(({ name }) => name)).toEqual(["结果.png", "结果.csv"]);
-    await composer.getByRole("textbox", { name: "研究问题" }).fill("刚才的数据是多少？");
-    await composer.getByRole("textbox", { name: "研究问题" }).press("Enter");
-    await expect.poll(() => requests.length).toBe(2);
-    expect(JSON.stringify(requests[1].messages.at(-1).content)).toContain("accuracy,0.91");
-  } finally {
-    server.closeAllConnections();
-    await new Promise((resolve) => server.close(resolve));
-  }
+test("研究讨论由 Codex 回答：没有上下文切换，显示工作区，可以拖入文件和图片", async ({ desktop }, info) => {
+  await desktop.page.getByRole("button", { name: "研究讨论", exact: true }).click();
+  await expect(desktop.page.getByRole("heading", { name: "问一个研究问题" })).toBeVisible();
+  await expect(desktop.page.getByText("只看原文", { exact: true })).toHaveCount(0);
+  await expect(desktop.page.getByRole("group", { name: "讨论工作区" })).toContainText("第一次发送时创建");
+  const composer = desktop.page.locator(".ar-chat-compose");
+  await composer.evaluate((node, encoded) => {
+    const dataTransfer = new DataTransfer();
+    const bytes = Uint8Array.from(atob(encoded), (character) => character.charCodeAt(0));
+    dataTransfer.items.add(new File([bytes], "结果.png", { type: "image/png" }));
+    dataTransfer.items.add(new File(["metric,value\naccuracy,0.91\n"], "结果.csv", { type: "text/csv" }));
+    dataTransfer.items.add(new File(["removed"], "移除我.txt"));
+    node.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer }));
+  }, await sampleImage(desktop.page));
+  await composer.getByRole("button", { name: "移除附件 移除我.txt" }).click();
+  await expect(composer.getByRole("button", { name: /查看附件 .*结果.csv/ })).toBeVisible();
+  await expect(composer.getByRole("button", { name: /移除我/ })).toHaveCount(0);
+  await composer.getByRole("textbox", { name: "研究问题" }).fill("对照截图和表格。");
+  await captureFixture(desktop.app, info.outputPath("discussion-agent.png"));
+
+  // 工作区接口：新讨论还没有工作区；恢复和查看都只作用于这个讨论自己的目录。
+  const status = await desktop.page.evaluate(async (projectId) => {
+    const { discussion } = await window.autoresearch.createDiscussion({ projectId });
+    const before = await window.autoresearch.getDiscussionWorkspace({ projectId, discussionId: discussion.id });
+    const state = await window.autoresearch.getDiscussionAgentState({ projectId, discussionId: discussion.id });
+    return { before, state };
+  }, fixture.projectId);
+  expect(status.before.exists).toBe(false);
+  expect(status.before.directory.replaceAll("\\", "/")).toMatch(/Discussions\/disc_\d{3}\/workspace$/);
+  expect(status.state).toMatchObject({ running: false, pendingQuestion: null, activity: [] });
 });

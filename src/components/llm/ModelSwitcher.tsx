@@ -6,7 +6,7 @@ import "./llm.css";
 
 type Slot = "active" | "agent";
 
-/** 顶栏的模型切换器：点一下切换论文分析/讨论用的模型，以及 Agent（论文 Codex、实验复现）用的模型。 */
+/** 顶栏的模型切换器：点一下切换论文分析用的模型，以及 Agent（研究讨论、论文 Codex、实验复现）用的模型。 */
 export function ModelSwitcher({ state, onSelect, onManage }: {
   state: LlmState | null;
   onSelect: (slot: Slot, providerId: string, model: string) => Promise<void>;
@@ -42,17 +42,17 @@ export function ModelSwitcher({ state, onSelect, onManage }: {
   const agentWarning = slot === "agent" && !state.codex.cliAvailable;
 
   return <div className="llm-switch-wrap" ref={root}>
-    <button type="button" className={`llm-switch ${open ? "is-open" : ""}`} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((value) => !value)} title={`论文分析和讨论：${selectionLabel(state, state.active)}\nAgent：${selectionLabel(state, state.agent)}`}>
+    <button type="button" className={`llm-switch ${open ? "is-open" : ""}`} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((value) => !value)} title={`论文分析：${selectionLabel(state, state.active)}\nAgent：${selectionLabel(state, state.agent)}`}>
       <span className={`connection-dot ${ready ? "is-on" : ""}`} />
       <span className="llm-switch-label">{selectionLabel(state, state.active)}</span>
       <ChevronDown size={13} />
     </button>
     {open && <div className="llm-pop" role="dialog" aria-label="切换模型">
       <div className="llm-pop-tabs" role="tablist">
-        <button type="button" role="tab" aria-selected={slot === "active"} className={slot === "active" ? "is-active" : ""} onClick={() => setSlot("active")}><Sparkles size={13} /><span><strong>分析与讨论</strong><small>{selectionLabel(state, state.active)}</small></span></button>
+        <button type="button" role="tab" aria-selected={slot === "active"} className={slot === "active" ? "is-active" : ""} onClick={() => setSlot("active")}><Sparkles size={13} /><span><strong>论文分析</strong><small>{selectionLabel(state, state.active)}</small></span></button>
         <button type="button" role="tab" aria-selected={slot === "agent"} className={slot === "agent" ? "is-active" : ""} onClick={() => setSlot("agent")}><Bot size={13} /><span><strong>Agent</strong><small>{selectionLabel(state, state.agent)}</small></span></button>
       </div>
-      <p className="llm-pop-hint">{slot === "active" ? "论文分析、研究讨论使用。可以选任何服务商。" : "论文 Codex、实验复现使用。需要本机 Codex CLI，且服务商支持 Responses 协议。"}</p>
+      <p className="llm-pop-hint">{slot === "active" ? "论文分析使用。可以选任何服务商。" : "研究讨论、论文 Codex、实验复现使用。需要本机 Codex CLI，且服务商支持 Responses 协议。"}</p>
       {agentWarning && <p className="llm-pop-warn">没有检测到 Codex CLI，Agent 暂时不能运行。请先安装 Codex。</p>}
       <input className="llm-pop-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索模型" aria-label="搜索模型" autoFocus />
       <div className="llm-pop-list">

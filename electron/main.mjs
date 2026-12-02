@@ -23,7 +23,8 @@ import { ProjectEnvironmentService } from "./environments/service.mjs";
 import { AppIterations } from "./iterations.mjs";
 import { parseLaunchProfile } from "./launch-profile.mjs";
 import { ChatAttachments, attachmentMetadata, localAttachmentPrompt } from "./chat-attachments.mjs";
-import { DiscussionStore } from "./discussions.mjs";
+import { DiscussionStore, assertDiscussionId } from "./discussions.mjs";
+import { DiscussionWorkspace, activityFromEvent, buildDiscussionPrompt, extractCodeLinks, recordActivity } from "./discussion-agent.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const isDev = process.argv.includes("--dev");
@@ -59,6 +60,18 @@ function paperAgentState(projectId, paperId) {
 
 function emitPaperAgentState(projectId, paperId) {
   emitProgress("paper-agent:update", paperAgentState(projectId, paperId));
+}
+/** 正在运行的研究讨论 Codex：每个讨论同时只跑一轮，可停止、可回答问题，进展推给界面。 */
+const discussionAgentRuns = new Map();
+const discussionKey = (projectId, discussionId) => `${projectId}:${discussionId}`;
+
+function discussionAgentState(projectId, discussionId) {
+  const run = discussionAgentRuns.get(discussionKey(projectId, discussionId));
+  return { projectId, discussionId, running: Boolean(run), startedAt: run?.startedAt ?? null, pendingQuestion: run?.channel.pending ?? null, activity: run?.activity ?? [] };
+}
+
+function emitDiscussionAgentState(projectId, discussionId) {
+  emitProgress("discussion-agent:update", discussionAgentState(projectId, discussionId));
 }
 const aiCallContext = new AsyncLocalStorage();
 
@@ -290,7 +303,7 @@ async function workspaceLoad() {
 
 async function projectHasRunningWork(projectRoot, projectId) {
   const projectKey = `${projectId}:`;
-  if ([...activePaperAnalyses, ...activePaperAgents].some((key) => key.startsWith(projectKey))) return true;
+  if ([...activePaperAnalyses, ...activePaperAgents, ...discussionAgentRuns.keys()].some((key) => key.startsWith(projectKey))) return true;
   const experimentsRoot = join(projectRoot, "Experiments");
   for (const category of ["PaperReproductions", "DesignedExperiments", ""]) {
     const categoryRoot = category ? join(experimentsRoot, category) : experimentsRoot;
@@ -1129,53 +1142,205 @@ async function persistIdea(file, project, idea) {
   return saved;
 }
 
-async function sendMessage({ projectId, discussionId, content, attachmentIds, paperIds = [], scope = "snippets" }) {
+/** 把分析稿和研究笔记写成文件交给 Codex 读，不塞进提示里。每轮重写，内容以课题里最新的为准。 */
+async function writeDiscussionContext(discussionRoot, project, selectedIds) {
+  const directory = join(discussionRoot, "context");
+  await rm(directory, { recursive: true, force: true });
+  await mkdir(directory, { recursive: true });
+  const { analyses, notes } = modelMaterials(project, selectedIds);
+  const files = { analyses: {} };
+  for (const item of analyses) {
+    const path = join(directory, `analysis-${item.paperId}.md`);
+    await writeFile(path, `# ${item.title}\n\n${item.analysisScript}\n`, "utf8");
+    files.analyses[item.paperId] = path;
+  }
+  if (notes.length) {
+    files.notes = join(directory, "notes.md");
+    await writeFile(files.notes, `# 研究笔记\n\n${notes.map((note) => `## ${note.createdAt?.slice(0, 10) ?? ""}${note.paperId ? ` · ${note.paperId}` : ""}\n\n${note.text}`).join("\n\n")}\n`, "utf8");
+  }
+  return files;
+}
+
+/**
+ * 研究讨论：每条消息交给 Codex Agent 处理。Codex 可以读课题里的论文和分析稿、实时搜索网页、
+ * 克隆代码仓库并在讨论自己的工作区里运行命令；工作区每轮结束后提交一次，可以恢复。
+ */
+async function sendMessage({ projectId, discussionId, content, attachmentIds, paperIds = [] }) {
   const { file, project } = await loadProject(projectId);
   const store = discussionStore(projectId);
   const attachments = await chatAttachments.resolve(attachmentIds);
   const question = cleanString(content?.trim() || (attachments.length ? "请查看我附上的资料。" : ""), maxBodyLength, "消息");
   await reconcilePaperStates(projectId, file, project);
-  const selectedIds = paperIds.filter((id) => project.papers.some((paper) => paper.id === id));
-  const allChunks = await loadChunks(projectId, selectedIds);
-  const matches = searchChunks(question, allChunks, 8);
-  const sourceMap = new Map(project.papers.map((paper) => [paper.id, paper]));
-  const sources = matches.map((chunk) => ({
-    paperId: chunk.paperId,
-    title: sourceMap.get(chunk.paperId)?.title ?? chunk.paperId,
-    page: chunk.page,
-    chunkId: chunk.chunkId,
-    excerpt: chunk.text.slice(0, 700),
-  }));
-  const history = discussionId ? (await store.get(projectId, discussionId)).messages : [];
-  const contextMessages = history.slice(-10);
-  const recentFiles = contextMessages.findLast((entry) => entry.attachments?.length)?.attachments;
-  const modelAttachments = attachments.length || !recentFiles ? attachments
-    : await chatAttachments.resolve(recentFiles.map(({ id }) => id)).catch(() => []);
-  const sourceContext = matches.map((chunk) => {
-    const paper = sourceMap.get(chunk.paperId);
-    return `[${chunk.paperId} p.${chunk.page} | ${paper?.title ?? "文献"}]\n${chunk.text.slice(0, 1600)}`;
-  }).join("\n\n");
-  const { analyses, notes } = modelMaterials(project, selectedIds);
-  const structuredContext = scope === "snippets" ? "" : JSON.stringify({
-    analysisScripts: analyses,
-    researchNotes: notes,
-  }).slice(0, 18000);
-  const system = [
-    "你是研究讨论助手。仅把下面提供的文献片段当作论文证据；把推断明确标为推断。不得编造论文报告的数字、页码或结论。",
-    "引用证据时使用 [paper_id p.N] 格式。没有相关片段时明确说明未在当前选定文献中找到，不要假装完成外部检索。",
-    "研究者笔记是最高优先级的研究方向材料，但其中关于论文的事实仍需由原文证据支撑。",
-    `课题方向：${project.direction || "未填写"}`,
-    structuredContext ? `结构化研究上下文：\n${structuredContext}` : "",
-    sourceContext ? `检索到的论文片段：\n${sourceContext}` : "当前问题没有检索到文献片段；如回答论文事实，需说明证据不足。",
-  ].join("\n\n");
-  const { content: answer } = await callModel([{ role: "system", content: system }, ...contextMessages.filter((message) => message.role === "user" || message.role === "assistant").map(({ role, content: body }) => ({ role, content: body.slice(0, 8000) })), { role: "user", content: question }], { attachments: modelAttachments });
-  const now = new Date().toISOString();
-  const exchange = await store.appendExchange(projectId, discussionId, {
-    paperIds: selectedIds, scope,
-    userMessage: { id: randomUUID(), role: "user", content: question, createdAt: now, sources: [], scope, attachments: attachmentMetadata(attachments) },
-    assistantMessage: { id: randomUUID(), role: "assistant", content: answer, createdAt: now, sources, scope },
-  });
-  return { answer, sources, ...exchange, papers: project.papers };
+  const selectedIds = paperIds.filter((id) => project.papers.some((paper) => paper.id === id && paper.status === "parsed"));
+  const id = discussionId ? assertDiscussionId(discussionId) : (await store.locked(projectId, () => store.create(projectId))).discussion.id;
+  const key = discussionKey(projectId, id);
+  if (discussionAgentRuns.has(key)) throw new Error("这个讨论正在处理上一条消息。");
+
+  const projectRoot = assertProjectId(projectId);
+  const discussionRoot = store.directory(id);
+  const workspace = new DiscussionWorkspace({ root: discussionRoot });
+  const controller = new AbortController();
+  const channel = new QuestionChannel({ root: join(workspace.agentDirectory, "agent"), onChange: () => emitDiscussionAgentState(projectId, id) });
+  const run = { controller, channel, startedAt: new Date().toISOString(), activity: [] };
+  discussionAgentRuns.set(key, run);
+  emitDiscussionAgentState(projectId, id);
+
+  const context = aiCallContext.getStore();
+  const scopeId = context?.scopeId ?? "project";
+  const callId = randomUUID();
+  let callLog;
+  let before = null;
+  let sources = [];
+  const finish = async (message) => {
+    const changes = await workspace.checkpoint(`第 ${Math.ceil(((await store.get(projectId, id)).messageCount ?? 0) / 2)} 轮：${question.slice(0, 60)}`, before).catch(() => null);
+    return store.appendMessages(projectId, id, [{ ...message, id: randomUUID(), role: "assistant", createdAt: new Date().toISOString(), sources, activity: run.activity, ...(changes ? { workspace: changes } : {}) }]);
+  };
+  try {
+    const existing = await store.get(projectId, id);
+    const history = (existing.messages ?? []).filter((message) => message.role === "user" || message.role === "assistant");
+    await store.appendMessages(projectId, id, [{ id: randomUUID(), role: "user", content: question, createdAt: run.startedAt, sources: [], attachments: attachmentMetadata(attachments) }], { paperIds: selectedIds });
+
+    const allChunks = await loadChunks(projectId, selectedIds);
+    const titles = new Map(project.papers.map((paper) => [paper.id, paper.title]));
+    sources = searchChunks(question, allChunks, 6).map((chunk) => ({
+      paperId: chunk.paperId,
+      title: titles.get(chunk.paperId) ?? chunk.paperId,
+      page: chunk.page,
+      chunkId: chunk.chunkId,
+      excerpt: chunk.text.slice(0, 700),
+    }));
+    await workspace.prepare();
+    before = await workspace.head();
+    const contextFiles = await writeDiscussionContext(discussionRoot, project, selectedIds);
+    const prompt = buildDiscussionPrompt({
+      project,
+      projectRoot,
+      workspace: workspace.directory,
+      papers: project.papers.filter((paper) => selectedIds.includes(paper.id)),
+      contextFiles,
+      sources,
+      codeLinks: extractCodeLinks(allChunks),
+      resumed: Boolean(existing.agentThreadId),
+      history,
+      question,
+    });
+
+    const agent = await llmService.agentRuntime();
+    const settings = await currentSettings();
+    callLog = {
+      id: callId, projectId, scopeId,
+      ...(selectedIds.length ? { paperIds: selectedIds } : {}),
+      label: context?.label ?? "课题研究讨论",
+      taskType: "discussion",
+      status: "running",
+      startedAt: run.startedAt,
+      request: { messages: [{ role: "user", content: prompt }] },
+      rawResponse: "",
+      source: `Codex SDK · ${agent.label}`,
+      error: "",
+    };
+    await writeAiCallLog(projectRoot, scopeId, callId, callLog);
+
+    const questionServer = await channel.prepare({
+      serverSource: await readFile(new URL("./experiments/question-server.mjs", import.meta.url), "utf8"),
+      nodePath: process.env.AUTORESEARCH_NODE_PATH || process.execPath,
+      runAsNode: !process.env.AUTORESEARCH_NODE_PATH && Boolean(process.versions.electron),
+    });
+    channel.start();
+    const result = await runCodexSdk(prompt + localAttachmentPrompt(attachments), {
+      codexHome,
+      workingDirectory: workspace.directory,
+      imagePaths: attachments.filter((item) => item.mediaType).map((item) => item.path),
+      threadId: existing.agentThreadId,
+      signal: controller.signal,
+      reasoningEffort: settings.reasoningEffort,
+      // 只有讨论工作区可写；论文、分析稿和课题里的其他文件只读。
+      sandboxMode: "workspace-write",
+      approvalPolicy: "never",
+      networkAccessEnabled: true,
+      webSearchMode: "live",
+      enableMcpServers: true,
+      mcpServers: { autoresearch_questions: questionServer },
+      model: agent.model,
+      configOverrides: agent.configOverrides,
+      extraEnv: agent.env,
+      timeoutMs: 45 * 60_000,
+      maxAttempts: 1,
+      maxRecoveryAttempts: 5,
+      onThread: (threadId) => store.setThread(projectId, id, threadId),
+      onEvent: (event) => {
+        const step = activityFromEvent(event);
+        if (!step) return;
+        run.activity = recordActivity(run.activity, step);
+        emitDiscussionAgentState(projectId, id);
+      },
+    });
+    const exchange = await finish({ content: result.finalResponse });
+    await writeAiCallLog(projectRoot, scopeId, callId, { ...callLog, status: "complete", rawResponse: result.finalResponse, finishedAt: new Date().toISOString() });
+    return { answer: result.finalResponse, sources, ...exchange, papers: project.papers };
+  } catch (error) {
+    const stopped = controller.signal.aborted;
+    const message = stopped ? "研究者停止了这一轮。" : error instanceof Error ? error.message : String(error);
+    if (callLog) await writeAiCallLog(projectRoot, scopeId, callId, { ...callLog, status: "failed", error: message, finishedAt: new Date().toISOString() }).catch(() => {});
+    // 问题已经记进讨论时，把这一轮的结局也记下来，工作区的改动照常提交，方便恢复。
+    if ((await store.get(projectId, id).catch(() => null))?.messages?.at(-1)?.role === "user") {
+      await finish({ content: stopped ? "这一轮已停止。" : `这一轮没有完成：${message}`, failed: true }).catch(() => {});
+    }
+    throw stopped ? new Error("已停止这一轮讨论。") : error;
+  } finally {
+    await channel.cleanup().catch(() => {});
+    discussionAgentRuns.delete(key);
+    emitDiscussionAgentState(projectId, id);
+  }
+}
+
+/** 回答讨论里 Codex 提出的问题：答案交回同一轮，并记进讨论。 */
+async function answerDiscussionQuestion({ projectId, discussionId, requestId, answers }) {
+  const id = assertDiscussionId(discussionId);
+  const run = discussionAgentRuns.get(discussionKey(projectId, id));
+  if (!run) throw new Error("这一轮讨论已经结束，这个问题已失效。");
+  const { text } = await run.channel.answer(String(requestId ?? ""), answers);
+  const { discussion, discussions } = await discussionStore(projectId).appendMessages(projectId, id, [{ id: randomUUID(), role: "user", content: text, createdAt: new Date().toISOString(), sources: [] }]);
+  return { discussion, discussions, state: discussionAgentState(projectId, id) };
+}
+
+/** 停止讨论当前这一轮；待回答的问题一起取消。 */
+async function stopDiscussionAgent({ projectId, discussionId }) {
+  const id = assertDiscussionId(discussionId);
+  const run = discussionAgentRuns.get(discussionKey(projectId, id));
+  if (run) {
+    await run.channel.cancel("研究者停止了这一轮。");
+    run.controller.abort(new Error("已停止"));
+  }
+  return discussionAgentState(projectId, id);
+}
+
+/** 讨论工作区：查看改动、恢复到初始状态或某一轮之前、在文件管理器里打开。 */
+async function discussionWorkspace({ projectId, discussionId }) {
+  await loadProject(projectId);
+  return new DiscussionWorkspace({ root: discussionStore(projectId).directory(discussionId) }).status();
+}
+
+async function restoreDiscussionWorkspace({ projectId, discussionId, messageId }) {
+  await loadProject(projectId);
+  const id = assertDiscussionId(discussionId);
+  if (discussionAgentRuns.has(discussionKey(projectId, id))) throw new Error("请等这一轮结束或先停止，再恢复工作区。");
+  const store = discussionStore(projectId);
+  let target = "baseline";
+  if (messageId) {
+    const message = (await store.get(projectId, id)).messages.find((item) => item.id === messageId);
+    if (!message?.workspace?.before) throw new Error("这一轮没有工作区记录，无法恢复。");
+    target = message.workspace.before;
+  }
+  return new DiscussionWorkspace({ root: store.directory(id) }).restore(target);
+}
+
+async function openDiscussionWorkspace({ projectId, discussionId }) {
+  await loadProject(projectId);
+  const workspace = new DiscussionWorkspace({ root: discussionStore(projectId).directory(discussionId) });
+  const error = await shell.openPath(await workspace.prepare());
+  if (error) throw new Error(error);
+  return true;
 }
 
 async function sendPaperAgentMessage({ projectId, paperId, content, attachmentIds }) {
@@ -1717,15 +1882,24 @@ function registerHandlers() {
     return store.locked(projectId, () => store.rename(projectId, discussionId, title));
   });
   ipcMain.handle("discussion:delete", (_event, { projectId, discussionId }) => {
+    if (discussionAgentRuns.has(discussionKey(projectId, assertDiscussionId(discussionId)))) throw new Error("这个讨论正在运行，请先停止再删除。");
     const store = discussionStore(projectId);
     return store.locked(projectId, () => store.remove(projectId, discussionId));
   });
   ipcMain.handle("chat:send", (_event, payload) => {
     const paperIds = Array.isArray(payload?.paperIds) ? payload.paperIds : [];
     const scopeId = paperIds.length === 1 ? paperIds[0] : "project";
-    const label = paperIds.length === 1 ? "论文原文提问" : "课题研究讨论";
-    return withAiCallContext(payload, { label, taskType: "discussion", scopeId }, () => sendMessage(payload));
+    return withAiCallContext(payload, { label: "课题研究讨论", taskType: "discussion", scopeId }, () => sendMessage(payload));
   });
+  ipcMain.handle("discussion-agent:state", async (_event, payload) => {
+    await loadProject(payload?.projectId);
+    return discussionAgentState(payload.projectId, assertDiscussionId(payload?.discussionId));
+  });
+  ipcMain.handle("discussion-agent:answer", (_event, payload) => answerDiscussionQuestion(payload ?? {}));
+  ipcMain.handle("discussion-agent:stop", (_event, payload) => stopDiscussionAgent(payload ?? {}));
+  ipcMain.handle("discussion:workspace", (_event, payload) => discussionWorkspace(payload ?? {}));
+  ipcMain.handle("discussion:workspace-restore", (_event, payload) => restoreDiscussionWorkspace(payload ?? {}));
+  ipcMain.handle("discussion:workspace-open", (_event, payload) => openDiscussionWorkspace(payload ?? {}));
   ipcMain.handle("settings:get", () => currentSettings());
   ipcMain.handle("settings:save", (_event, payload) => updateSettings(payload));
   // 模型服务商：密钥只进不出，界面只能看到 hasKey。
@@ -1784,7 +1958,7 @@ if (!app.requestSingleInstanceLock()) {
       restart: async (phase) => {
         if (phase === "check") {
           const entries = await Promise.all([...experiments.entries.values()].map((entry) => entry.catch(() => null)));
-          if (activePaperAnalyses.size || activePaperAgents.size || paperAgentRuns.size || await environments.hasOperations()
+          if (activePaperAnalyses.size || activePaperAgents.size || paperAgentRuns.size || discussionAgentRuns.size || await environments.hasOperations()
             || entries.some((entry) => [...(entry?.conversations.values() ?? [])].some((runtime) => runtime.turn)
               || [...(entry?.jobs.values() ?? [])].some((job) => job.status === "running"))) throw new Error("请等当前研究任务完成后再更新并重启。");
           return { executable: process.execPath, args: [app.getAppPath(), ...process.argv.slice(2)] };

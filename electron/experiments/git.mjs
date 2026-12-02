@@ -62,13 +62,13 @@ export class WorkspaceGit {
   }
 
   /** 新建仓库并提交基线。返回基线提交号；没有 Git 时返回 null。 */
-  async init(workspace) {
+  async init(workspace, message = "基线：从复现实验复制的代码") {
     if (!(await this.available())) return null;
     if (!(await this.isRepo(workspace))) await this.run(workspace, ["init", "-q"]);
     const ignore = join(workspace, ".gitignore");
     try { await lstat(ignore); }
     catch { await writeFile(ignore, defaultIgnore, "utf8"); }
-    const commit = await this.snapshot(workspace, "基线：从复现实验复制的代码");
+    const commit = await this.snapshot(workspace, message);
     await this.run(workspace, ["tag", "-f", BASELINE_TAG]);
     return commit;
   }
