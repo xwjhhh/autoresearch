@@ -172,7 +172,7 @@ function ProviderEditor({ state, provider, draftId, actions, onClose }: { state:
   };
   const useModel = async (slot: Slot) => {
     setError("");
-    try { await actions.onSelect(slot, draft.id!, testModel); setTested((current) => `${current} · ${slot === "active" ? "已设为分析与讨论模型" : "已设为 Agent 模型"}`); }
+    try { await actions.onSelect(slot, draft.id!, testModel); setTested((current) => `${current} · ${slot === "active" ? "已设为论文分析模型" : "已设为 Agent 模型"}`); }
     catch (reason) { setError(errorText(reason)); }
   };
 
@@ -232,7 +232,7 @@ function ProviderEditor({ state, provider, draftId, actions, onClose }: { state:
       {tested && <span className="llm-test-ok"><Check size={13} />{tested}</span>}
     </div>
     {tested && <div className="llm-use">
-      <button type="button" className="button button--small" onClick={() => void useModel("active")}>设为分析与讨论模型</button>
+      <button type="button" className="button button--small" onClick={() => void useModel("active")}>设为论文分析模型</button>
       <button type="button" className="button button--small" disabled={!agentCapable} title={agentCapable ? "" : "需要勾选 Responses 协议"} onClick={() => void useModel("agent")}>设为 Agent 模型</button>
     </div>}
     {error && <p className="llm-error"><CircleAlert size={13} />{error}</p>}

@@ -41,7 +41,10 @@
 .ds-bubble { padding: 9px 13px; color: #24302e; border: 1px solid #d3e5da; border-radius: 8px; background: #eaf3ee; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ds-avatar { width: 20px; height: 20px; display: grid; place-items: center; color: #2f6b52; border-radius: 5px; background: #e3eee5; }
 .ds-scope-tag { padding: 0 6px; color: #4c5a5e; border-radius: 3px; background: #edf1f2; font-size: 10px; line-height: 17px; }
+.ds-scope-tag--failed { color: #7b3a33; background: #fbf1ef; }
 .ds-answer { padding: 11px 14px; border: 1px solid #e3e8e4; border-radius: 8px; background: #fff; }
+.ds-answer.is-failed { color: #6b4a45; border-color: #efd9d5; background: #fdf8f7; }
+.ds-markdown a { color: #1c5f50; text-decoration: underline; text-decoration-color: #a9cbb8; text-underline-offset: 2px; overflow-wrap: anywhere; }
 .ds-markdown { color: #2c3836; font-size: 12.5px; line-height: 1.8; overflow-wrap: anywhere; }
 .ds-markdown > :first-child { margin-top: 0; }
 .ds-markdown > :last-child { margin-bottom: 0; }
@@ -70,15 +73,30 @@
 .ds-sources li p { margin: 2px 0 0; color: #4b5956; font-size: 11px; line-height: 1.6; }
 .ds-no-sources { margin-left: auto; }
 .ds-thinking { display: flex; align-items: center; gap: 7px; color: #285e86; font-size: 11px; }
+.ds-link--danger { display: inline-flex; align-items: center; gap: 3px; margin-left: 4px; color: #94403a; }
+.ds-link--danger:disabled { color: #8a9592; cursor: default; }
+.ds-working { display: flex; flex-direction: column; gap: 6px; padding: 9px 12px; border: 1px dashed #d4e0ea; border-radius: 8px; background: #f8fbfd; }
+.ds-activity { display: flex; flex-direction: column; gap: 3px; margin: 0; padding: 0; list-style: none; color: #4b5956; font-size: 11px; }
+.ds-activity li { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
+.ds-activity li svg { flex: none; margin-top: 3px; color: #5f7d72; }
+.ds-activity li span { min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 10.5px; }
+.ds-activity li.is-failed, .ds-activity li.is-failed svg { color: #94403a; }
+.ds-trace { display: flex; flex-direction: column; gap: 4px; color: #5f6d6b; font-size: 11px; }
+.ds-trace summary { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.ds-trace details[open] > .ds-activity, .ds-trace details[open] > .ds-files { margin-top: 5px; padding: 8px 10px; border: 1px solid #e8ece8; border-radius: 6px; background: #fbfcfb; }
+.ds-files { display: flex; flex-direction: column; gap: 2px; margin: 0; list-style: none; }
+.ds-files li { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.ds-files code { min-width: 0; overflow-wrap: anywhere; font: 10.5px var(--mono); }
+.ds-files small { color: #5f7d72; font: 10px var(--mono); white-space: nowrap; }
 .ds-error { margin: 0; padding: 8px 12px; color: #7b3a33; border: 1px solid #efd9d5; border-radius: 6px; background: #fbf1ef; font-size: 11px; }
 
 .ds-composer { border-top: 1px solid #e4e8e4; background: #fff; }
 .ds-composer > * { width: min(100%, 780px); margin-right: auto; margin-left: auto; padding-right: 24px; padding-left: 24px; box-sizing: border-box; }
 .ds-composer > .ar-chat-compose { width: min(calc(100% - 48px), 732px); margin-top: 7px; padding: 9px 12px; }
 .ds-composer-tools { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 10px; }
-.ds-scope { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid #e0e6e1; border-radius: 5px; background: #f1f4f1; }
-.ds-scope button { min-height: 24px; padding: 0 9px; color: #4b5956; border: 0; border-radius: 3px; background: transparent; cursor: pointer; font-size: 11px; font-weight: 550; }
-.ds-scope button.is-active { color: #1f3b31; background: #fff; box-shadow: 0 1px 2px rgb(30 50 38 / 10%); }
+.ds-workspace { display: inline-flex; align-items: center; gap: 2px; min-height: 26px; padding: 0 4px 0 8px; border: 1px solid #e0e6e1; border-radius: 5px; background: #f6f8f6; }
+.ds-workspace .ds-link { display: inline-flex; align-items: center; gap: 3px; }
+.ds-workspace .ds-link:disabled { color: #8a9592; cursor: default; }
 .ds-scope-help { flex: 1 1 200px; min-width: 0; }
 .ds-picker { position: absolute; z-index: 6; bottom: calc(100% + 6px); left: 24px; width: min(440px, calc(100% - 48px)); padding: 10px; border: 1px solid #dfe6e0; border-radius: 8px; background: #fff; box-shadow: 0 12px 30px rgba(24, 43, 37, .16); }
 .ds-picker-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }

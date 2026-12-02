@@ -92,6 +92,17 @@ contextBridge.exposeInMainWorld("autoresearch", {
   createDiscussion: (payload) => invoke("discussion:create", payload),
   renameDiscussion: (payload) => invoke("discussion:rename", payload),
   deleteDiscussion: (payload) => invoke("discussion:delete", payload),
+  getDiscussionAgentState: (payload) => invoke("discussion-agent:state", payload),
+  answerDiscussionQuestion: (payload) => invoke("discussion-agent:answer", payload),
+  stopDiscussionAgent: (payload) => invoke("discussion-agent:stop", payload),
+  onDiscussionAgentUpdate: (callback) => {
+    const listener = (_event, state) => callback(state);
+    ipcRenderer.on("discussion-agent:update", listener);
+    return () => ipcRenderer.removeListener("discussion-agent:update", listener);
+  },
+  getDiscussionWorkspace: (payload) => invoke("discussion:workspace", payload),
+  restoreDiscussionWorkspace: (payload) => invoke("discussion:workspace-restore", payload),
+  openDiscussionWorkspace: (payload) => invoke("discussion:workspace-open", payload),
   sendPaperAgentMessage: (payload) => invoke("paper-agent:send", payload),
   getPaperAgentState: (payload) => invoke("paper-agent:state", payload),
   answerPaperAgentQuestion: (payload) => invoke("paper-agent:answer", payload),

@@ -90,6 +90,36 @@ test("新建、发送、改名、删除；发送时记下引用范围，新讨�
   }
 });
 
+test("逐条追加消息、记下 Codex 会话号；删除讨论时一并删除它的工作区", async () => {
+  const ctx = await setup();
+  try {
+    const { discussion } = await ctx.store.create(projectId);
+    const first = await ctx.store.appendMessages(projectId, discussion.id, [message("user", "复现需要什么 Python 版本？")], { paperIds: ["paper_001", "paper_001"] });
+    assert.equal(first.discussion.title, "复现需要什么 Python 版本？");
+    assert.deepEqual(first.discussion.paperIds, ["paper_001"]);
+    assert.equal(first.discussion.messageCount, 1);
+    await ctx.store.setThread(projectId, discussion.id, "thread-1");
+    const second = await ctx.store.appendMessages(projectId, discussion.id, [message("assistant", "README 要求 3.10")]);
+    assert.equal(second.discussion.agentThreadId, "thread-1");
+    assert.equal(second.discussion.messages.length, 2);
+    assert.equal(second.discussion.title, "复现需要什么 Python 版本？");
+    assert.equal(Object.hasOwn(second.discussions[0], "agentThreadId"), false);
+    assert.equal(Object.hasOwn(second.discussions[0], "messages"), false);
+    await ctx.store.setThread(projectId, discussion.id, null);
+    assert.equal(Object.hasOwn(await ctx.store.get(projectId, discussion.id), "agentThreadId"), false);
+
+    const directory = ctx.store.directory(discussion.id);
+    assert.equal(directory, join(ctx.root, "Discussions", "disc_001"));
+    assert.throws(() => ctx.store.directory("../x"), /编号无效/);
+    await mkdir(join(directory, "workspace"), { recursive: true });
+    await writeFile(join(directory, "workspace", "a.txt"), "x");
+    await ctx.store.remove(projectId, discussion.id);
+    assert.deepEqual(await readdir(join(ctx.root, "Discussions")), ["index.json"]);
+  } finally {
+    await rm(ctx.root, { recursive: true, force: true });
+  }
+});
+
 test("两个讨论同时发送时索引不会丢失任何一个", async () => {
   const ctx = await setup();
   try {

@@ -1,15 +1,31 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { BookOpen, Check, ChevronDown, FlaskConical, Lightbulb, LoaderCircle, MessageSquareText, Pencil, Plus, Sparkles, StickyNote, Trash2, X } from "lucide-react";
-import type { DesktopBridge, Discussion, DiscussionScope, EvidenceSource, Message, Paper, Project } from "../../types";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { BookOpen, Check, ChevronDown, CircleHelp, FileText, FlaskConical, FolderOpen, Globe, Lightbulb, LoaderCircle, MessageSquareText, Pencil, Plus, RotateCcw, Search, Sparkles, Square, StickyNote, Terminal, Trash2, CircleAlert, Wrench, X } from "lucide-react";
+import type { AgentActivityStep, DesktopBridge, Discussion, DiscussionAgentState, DiscussionWorkspaceStatus, EvidenceSource, Message, Paper, Project } from "../../types";
 import { formatDate } from "../../uiText";
 import { Markdown } from "../../components/markdown.jsx";
+import { AgentQuestionDialog } from "../../components/AgentQuestionDialog";
 import "./screen.css";
 
-// 后端只区分两种上下文：只给原文片段，或原文片段加上选定论文的分析稿和研究笔记。
-const scopes: Array<{ id: DiscussionScope; label: string; help: string }> = [
-  { id: "snippets", label: "只看原文", help: "只参考从勾选论文里检索到的原文片段，适合核对细节和引用。" },
-  { id: "analysis", label: "原文 + 分析稿和笔记", help: "在原文片段之外，加入勾选论文的分析稿和你的研究笔记，适合讨论思路。" },
-];
+// 研究讨论由 Codex Agent 回答：读勾选论文的全文和分析稿、实时搜索网页、克隆代码仓库，
+// 并在这个讨论自己的工作区里运行验证。工作区每轮结束后记一次，可以恢复到初始状态或某一轮之前。
+const legacyScopeLabel: Record<string, string> = { snippets: "只看原文", analysis: "原文 + 分析稿和笔记", all: "原文 + 分析稿和笔记" };
+
+const activityIcon = (kind: AgentActivityStep["kind"]) => {
+  const size = 11;
+  if (kind === "search") return <Search size={size} />;
+  if (kind === "command") return <Terminal size={size} />;
+  if (kind === "file") return <FileText size={size} />;
+  if (kind === "question") return <CircleHelp size={size} />;
+  if (kind === "error") return <CircleAlert size={size} />;
+  return <Wrench size={size} />;
+};
+
+function ActivityList({ steps, live = false }: { steps: AgentActivityStep[]; live?: boolean }) {
+  return <ol className="ds-activity">{steps.map((step) => <li key={step.id} className={step.failed ? "is-failed" : ""}>
+    {live && !step.done ? <LoaderCircle className="spin" size={11} /> : activityIcon(step.kind)}
+    <span>{step.text}</span>
+  </li>)}</ol>;
+}
 
 const timeOf = (value: string) => {
   const date = new Date(value);
@@ -22,7 +38,6 @@ export interface DiscussionSendInput {
   discussionId: string | null;
   content: string;
   paperIds: string[];
-  scope: DiscussionScope;
 }
 
 export function DiscussionView({ project, activeId, onSelect, question, setQuestion, pending, sending, onSend, onRename, onDelete, onOpenPaper, onSaveNote, onSaveIdea, onBuildExperiment, api = window.autoresearch }: {
@@ -52,12 +67,28 @@ export function DiscussionView({ project, activeId, onSelect, question, setQuest
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [paperIds, setPaperIds] = useState<string[]>(() => parsedPapers.map((paper) => paper.id));
-  const [scope, setScope] = useState<DiscussionScope>("snippets");
   const [pickerOpen, setPickerOpen] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
+  const [agent, setAgent] = useState<DiscussionAgentState | null>(null);
+  const [workspace, setWorkspace] = useState<DiscussionWorkspaceStatus | null>(null);
+  const [answering, setAnswering] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [restoring, setRestoring] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
+  const running = Boolean(agent?.running && agent.discussionId === activeId);
+  const working = sending || running;
 
-  // 读取当前讨论；别处更新了它（例如离开页面期间回答回来了）也会重新读取。
+  // Codex 是否仍在跑、做到哪一步、有没有等你回答的问题；离开页面再回来也能接上。
+  useEffect(() => {
+    setAgent(null);
+    if (!activeId) return;
+    let alive = true;
+    api.getDiscussionAgentState({ projectId: project.id, discussionId: activeId }).then((state) => { if (alive) setAgent(state); }).catch(() => {});
+    const stop = api.onDiscussionAgentUpdate((state) => { if (state.projectId === project.id && state.discussionId === activeId) setAgent(state); });
+    return () => { alive = false; stop(); };
+  }, [api, project.id, activeId]);
+
+  // 读取当前讨论；别处更新了它、这一轮开始或结束时也重新读取（问题和结局都由后端记进讨论）。
   useEffect(() => {
     setError("");
     if (!activeId) { setDiscussion(null); return; }
@@ -68,21 +99,29 @@ export function DiscussionView({ project, activeId, onSelect, question, setQuest
       .catch((reason) => { if (alive) setError(reason instanceof Error ? reason.message : String(reason)); })
       .finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
-  }, [api, project.id, activeId, summary?.updatedAt]);
+  }, [api, project.id, activeId, summary?.updatedAt, working]);
 
-  // 每个讨论记住自己的引用范围和上下文；新讨论默认勾选全部已解析的论文。
+  const refreshWorkspace = useCallback(() => {
+    if (!activeId) { setWorkspace(null); return; }
+    api.getDiscussionWorkspace({ projectId: project.id, discussionId: activeId }).then(setWorkspace).catch(() => setWorkspace(null));
+  }, [api, project.id, activeId]);
+  useEffect(() => { if (!working) refreshWorkspace(); }, [refreshWorkspace, working]);
+
+  // 每个讨论记住自己的引用范围；新讨论默认勾选全部已解析的论文。
   useEffect(() => {
     const parsed = new Set(parsedPapers.map((paper) => paper.id));
-    const saved = discussion?.id === activeId ? discussion?.paperIds : null;
+    // 刚建好、还没有消息的讨论里 paperIds 是空数组，不算"选过"。
+    const saved = discussion?.id === activeId && discussion.messages?.length ? discussion.paperIds : null;
     setPaperIds(saved ? saved.filter((id) => parsed.has(id)) : [...parsed]);
-    setScope(discussion?.id === activeId && discussion?.scope === "analysis" ? "analysis" : "snippets");
   }, [activeId, discussion?.id]);
 
   const messages = discussion?.id === activeId ? discussion?.messages ?? [] : [];
+  // 问题在这一轮开始时就记进了讨论；读到之后不再单独显示待发送的那条。
+  const pendingShown = pending && !(agent?.startedAt && messages.some((message) => message.role === "user" && message.createdAt === agent.startedAt)) ? pending : null;
   useEffect(() => {
     const element = scroller.current;
     if (element) element.scrollTop = element.scrollHeight;
-  }, [messages.length, pending, activeId]);
+  }, [messages.length, pending, activeId, agent?.activity.length]);
 
   useEffect(() => {
     if (!pickerOpen) return;
@@ -95,7 +134,6 @@ export function DiscussionView({ project, activeId, onSelect, question, setQuest
 
   const savedMessageIds = new Set((project.notes ?? []).map((note) => note.fromMessageId).filter((id): id is string => Boolean(id)));
   const papersById = new Map(project.papers.map((paper) => [paper.id, paper]));
-  const currentScope = scopes.find((item) => item.id === scope) ?? scopes[0];
   const title = summary?.title ?? (activeId ? "讨论" : "新讨论");
 
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
@@ -104,10 +142,49 @@ export function DiscussionView({ project, activeId, onSelect, question, setQuest
   const submit = async (event?: FormEvent) => {
     event?.preventDefault();
     const content = question.trim();
-    if ((!content && !attachments.length) || sending) return;
+    if ((!content && !attachments.length) || working) return;
     setError("");
-    const saved = await onSend({ discussionId: activeId, content, paperIds, scope, attachmentIds: attachments.map(({ id }) => id) });
-    if (saved) { setDiscussion(saved); setAttachments([]); }
+    const files = attachments;
+    setAttachments([]);
+    const saved = await onSend({ discussionId: activeId, content, paperIds, attachmentIds: files.map(({ id }) => id) });
+    if (saved) setDiscussion(saved);
+  };
+
+  const reason = (value: unknown) => value instanceof Error ? value.message : String(value);
+
+  const answer = async (answers: Record<string, string>) => {
+    const question = agent?.pendingQuestion;
+    if (!question || !activeId) return false;
+    setAnswering(true);
+    setError("");
+    try {
+      const result = await api.answerDiscussionQuestion({ projectId: project.id, discussionId: activeId, requestId: question.requestId, answers });
+      setDiscussion(result.discussion);
+      setAgent(result.state);
+      return true;
+    } catch (value) { setError(reason(value)); return false; }
+    finally { setAnswering(false); }
+  };
+
+  const stop = async () => {
+    if (!activeId) return;
+    setStopping(true);
+    try { setAgent(await api.stopDiscussionAgent({ projectId: project.id, discussionId: activeId })); }
+    catch (value) { setError(reason(value)); }
+    finally { setStopping(false); }
+  };
+
+  const restore = async (messageId?: string) => {
+    if (!activeId) return;
+    const prompt = messageId
+      ? "把工作区恢复到这一轮开始之前？这一轮和之后各轮在工作区里的改动、克隆的仓库和下载的文件都会删除，对话记录保留。"
+      : "把工作区恢复到初始状态？工作区里的所有改动、克隆的仓库和下载的文件都会删除，对话记录保留。";
+    if (!window.confirm(prompt)) return;
+    setRestoring(true);
+    setError("");
+    try { setWorkspace(await api.restoreDiscussionWorkspace({ projectId: project.id, discussionId: activeId, ...(messageId ? { messageId } : {}) })); }
+    catch (value) { setError(reason(value)); }
+    finally { setRestoring(false); }
   };
 
   const cite = (sources: EvidenceSource[]) => (paperId: string | null, page: number, raw: string) => {
@@ -150,8 +227,8 @@ export function DiscussionView({ project, activeId, onSelect, question, setQuest
         </form> : <>
           <h1 title={title}>{title}</h1>
           {activeId && <button type="button" className="ds-icon-button" aria-label="重命名讨论" title="重命名" onClick={() => setRenaming(summary?.title ?? "")}><Pencil size={13} /></button>}
-          <span className="ds-head-meta">{messages.length ? `${messages.length} 条 · ` : ""}引用 {paperIds.length} 篇 · {currentScope.label}</span>
-          {activeId && <button type="button" className="ds-icon-button ds-icon-button--danger" aria-label="删除讨论" title="删除讨论" onClick={async () => { if (window.confirm(`删除讨论「${title}」？删除后不能恢复。`)) await onDelete(activeId); }}><Trash2 size={13} /></button>}
+          <span className="ds-head-meta">{messages.length ? `${messages.length} 条 · ` : ""}引用 {paperIds.length} 篇 · Codex 可联网</span>
+          {activeId && <button type="button" className="ds-icon-button ds-icon-button--danger" aria-label="删除讨论" title={working ? "这一轮结束或停止后才能删除" : "删除讨论（连同工作区）"} disabled={working} onClick={async () => { if (window.confirm(`删除讨论「${title}」？对话和它的工作区都会删除，不能恢复。`)) await onDelete(activeId); }}><Trash2 size={13} /></button>}
         </>}
       </header>
 
@@ -160,8 +237,8 @@ export function DiscussionView({ project, activeId, onSelect, question, setQuest
           {loading && !messages.length && <div className="ds-muted ds-loading"><LoaderCircle className="spin" size={14} />正在读取讨论</div>}
           {!loading && !messages.length && !pending && <div className="ds-intro">
             <span className="ds-intro-icon"><MessageSquareText size={18} /></span>
-            <h2>问一个关于这些论文的问题</h2>
-            <p>回答只依据勾选论文里检索到的原文{scope === "analysis" ? "、分析稿和你的笔记" : ""}，引用会标出页码，点一下就能打开原文。</p>
+            <h2>问一个研究问题</h2>
+            <p>研究助手是一个 Codex Agent：会读勾选论文的全文、分析稿和你的笔记，需要时搜索网页、找到并克隆论文的代码仓库，在这个讨论自己的工作区里运行验证。论文引用会标出页码，点一下就能打开原文；工作区随时可以恢复。</p>
           </div>}
           {messages.map((message, index) => message.role === "user"
             ? <article className="ds-msg ds-msg--user" key={message.id}>
@@ -169,14 +246,22 @@ export function DiscussionView({ project, activeId, onSelect, question, setQuest
               <div className="ds-bubble"><ChatAttachments files={message.attachments} api={api} />{message.content}</div>
             </article>
             : <article className="ds-msg ds-msg--assistant" key={message.id}>
-              <header><span className="ds-avatar" aria-hidden="true"><Sparkles size={11} /></span><strong>研究助手</strong><time>{timeOf(message.createdAt)}</time>{message.scope && <span className="ds-scope-tag">{message.scope === "snippets" ? "只看原文" : "原文 + 分析稿和笔记"}</span>}</header>
-              <div className="ds-answer ds-markdown"><Markdown source={message.content} renderCitation={cite(message.sources ?? [])} /></div>
+              <header><span className="ds-avatar" aria-hidden="true"><Sparkles size={11} /></span><strong>研究助手</strong><time>{timeOf(message.createdAt)}</time>{message.scope && legacyScopeLabel[message.scope] && <span className="ds-scope-tag">{legacyScopeLabel[message.scope]}</span>}{message.failed && <span className="ds-scope-tag ds-scope-tag--failed">未完成</span>}</header>
+              <div className={`ds-answer ds-markdown ${message.failed ? "is-failed" : ""}`}><Markdown source={message.content} renderCitation={cite(message.sources ?? [])} links /></div>
+              {(message.activity?.length || message.workspace?.total) ? <div className="ds-trace">
+                {message.activity?.length ? <details><summary><Globe size={11} />过程 {message.activity.length} 步</summary><ActivityList steps={message.activity} /></details> : null}
+                {message.workspace?.total ? <details>
+                  <summary><FileText size={11} />工作区改动 {message.workspace.total} 个文件</summary>
+                  <ul className="ds-files">{message.workspace.files.map((file) => <li key={file.path}><code>{file.path}</code>{file.added !== null && <small>+{file.added} −{file.removed}</small>}</li>)}{message.workspace.total > message.workspace.files.length && <li className="ds-muted">还有 {message.workspace.total - message.workspace.files.length} 个文件</li>}</ul>
+                  <button type="button" className="ds-action" disabled={working || restoring} onClick={() => void restore(message.id)}><RotateCcw size={12} />恢复到这一轮之前</button>
+                </details> : null}
+              </div> : null}
               <div className="ds-actions">
                 <button type="button" className="ds-action" disabled={savedMessageIds.has(message.id)} onClick={() => void onSaveNote(message.content, { fromMessageId: message.id })}>{savedMessageIds.has(message.id) ? <><Check size={12} />已存为笔记</> : <><StickyNote size={12} />存为笔记</>}</button>
                 <button type="button" className="ds-action" onClick={() => onSaveIdea(message, messages[index - 1]?.role === "user" ? messages[index - 1] : undefined)}><Lightbulb size={12} />存为 Idea</button>
                 <button type="button" className="ds-action" disabled={!parsedPapers.length} title={parsedPapers.length ? "带着这条结论去新建实验；实验需要绑定一篇论文" : "先导入并解析论文"} onClick={() => buildExperiment(message, messages[index - 1]?.role === "user" ? messages[index - 1] : undefined)}><FlaskConical size={12} />据此建实验</button>
                 {message.sources?.length ? <details className="ds-sources">
-                  <summary>检索到 {message.sources.length} 个片段</summary>
+                  <summary>关键词匹配到 {message.sources.length} 个片段</summary>
                   <ul>{message.sources.map((source) => {
                     const paper = papersById.get(source.paperId);
                     return <li key={source.chunkId}>
@@ -184,13 +269,18 @@ export function DiscussionView({ project, activeId, onSelect, question, setQuest
                       <p>{source.excerpt.slice(0, 220)}{source.excerpt.length > 220 ? "…" : ""}</p>
                     </li>;
                   })}</ul>
-                </details> : <span className="ds-muted ds-no-sources">没有检索到原文片段</span>}
+                </details> : null}
               </div>
             </article>)}
-          {pending && <>
-            <article className="ds-msg ds-msg--user"><header><strong>你</strong></header><div className="ds-bubble">{pending}</div></article>
-            <div className="ds-thinking"><LoaderCircle className="spin" size={13} />正在检索原文、整理回答</div>
-          </>}
+          {pendingShown && <article className="ds-msg ds-msg--user"><header><strong>你</strong></header><div className="ds-bubble">{pendingShown}</div></article>}
+          {working && <div className="ds-working" aria-live="polite">
+            <div className="ds-thinking">
+              <LoaderCircle className="spin" size={13} />
+              {agent?.pendingQuestion ? "Codex 在等你回答问题" : agent?.activity.length ? "Codex 正在处理" : "Codex 正在启动"}
+              <button type="button" className="ds-link ds-link--danger" disabled={stopping || !running} onClick={() => void stop()}><Square size={10} />停止</button>
+            </div>
+            {agent?.activity.length ? <ActivityList steps={agent.activity.slice(-8)} live /> : null}
+          </div>}
           {error && <p className="ds-error" role="alert">{error}</p>}
         </div>
       </div>
@@ -198,10 +288,12 @@ export function DiscussionView({ project, activeId, onSelect, question, setQuest
       <form className="ds-composer" onSubmit={submit}>
         <div className="ds-composer-tools">
           <button type="button" className="button button--small ds-picker-trigger" aria-expanded={pickerOpen} aria-haspopup="dialog" onClick={() => setPickerOpen((value) => !value)}><BookOpen size={12} />引用 {paperIds.length}/{parsedPapers.length} 篇<ChevronDown size={12} /></button>
-          <div className="ds-scope" role="group" aria-label="上下文">
-            {scopes.map((item) => <button type="button" key={item.id} aria-pressed={scope === item.id} className={scope === item.id ? "is-active" : ""} title={item.help} onClick={() => setScope(item.id)}>{item.label}</button>)}
+          <div className="ds-workspace" role="group" aria-label="讨论工作区">
+            <span className="ds-muted" title={workspace?.directory}>{!activeId || !workspace?.exists ? "工作区：第一次发送时创建" : workspace.tracked ? (workspace.changed ? `工作区：${workspace.changed} 处改动` : "工作区：初始状态") : "工作区：没有 Git，不记录改动"}</span>
+            {activeId && <button type="button" className="ds-link" onClick={() => void api.openDiscussionWorkspace({ projectId: project.id, discussionId: activeId }).catch((value) => setError(reason(value)))}><FolderOpen size={11} />打开</button>}
+            {activeId && workspace?.exists && <button type="button" className="ds-link" disabled={working || restoring || (workspace.tracked && !workspace.changed)} title={working ? "这一轮结束或停止后才能恢复" : "删除工作区里的所有改动，对话记录保留"} onClick={() => void restore()}><RotateCcw size={11} />恢复初始状态</button>}
           </div>
-          <span className="ds-muted ds-scope-help">{paperIds.length ? currentScope.help : "没有勾选论文：回答只能依据课题方向" + (scope === "analysis" ? "和你的笔记" : "") + "，不会引用原文。"}</span>
+          <span className="ds-muted ds-scope-help">{paperIds.length ? "Codex 可以读勾选论文的全文、搜索网页、克隆代码，只能写这个讨论的工作区。" : "没有勾选论文：Codex 仍可搜索网页和代码，但不会引用论文原文。"}</span>
           {pickerOpen && <div className="ds-picker" role="dialog" aria-label="引用范围">
             <div className="ds-picker-head"><strong>引用范围</strong><span><button type="button" className="ds-link" onClick={() => setPaperIds(parsedPapers.map((paper) => paper.id))}>全选</button><button type="button" className="ds-link" onClick={() => setPaperIds([])}>清空</button><button type="button" className="ds-icon-button" aria-label="关闭" onClick={() => setPickerOpen(false)}><X size={13} /></button></span></div>
             <div className="ds-picker-list">
@@ -213,13 +305,22 @@ export function DiscussionView({ project, activeId, onSelect, question, setQuest
                 </label>;
               }) : <p className="ds-muted">还没有导入论文。</p>}
             </div>
-            <p className="ds-muted">只在勾选的论文里检索原文。这个讨论会记住你的选择。</p>
+            <p className="ds-muted">Codex 只读勾选的论文。这个讨论会记住你的选择。</p>
           </div>}
         </div>
-        <ChatComposer label="研究问题" placeholder="讨论文献、比较方法，或提出研究方向" value={question} onChange={setQuestion} files={attachments} setFiles={setAttachments} busy={sending} onSubmit={() => void submit()} status={sending ? "正在回答…" : undefined} api={api} />
-        <p className="ds-muted ds-hint">Enter 发送 · Shift + Enter 换行 · 引用会标出论文和页码，推断会注明是推断</p>
+        <ChatComposer label="研究问题" placeholder="讨论文献、比较方法，或提出研究方向" value={question} onChange={setQuestion} files={attachments} setFiles={setAttachments} disabled={running} busy={working} onSubmit={() => void submit()} status={working ? "Codex 正在处理…" : undefined} api={api} />
+        <p className="ds-muted ds-hint">Enter 发送 · Shift + Enter 换行 · 出处会标出论文页码、代码文件或网址，推断会注明是推断</p>
       </form>
     </section>
+    {agent?.pendingQuestion && running && <AgentQuestionDialog
+      key={agent.pendingQuestion.requestId}
+      question={agent.pendingQuestion}
+      busy={answering || stopping}
+      title="研究助手需要你决定"
+      description="Codex 已暂停。回答后会在同一轮继续；停止本轮则不再执行这次请求。"
+      onSubmit={answer}
+      onStop={() => void stop()}
+    />}
   </div>;
 }
 import { ChatAttachments, ChatComposer } from "../../components/ChatComposer";

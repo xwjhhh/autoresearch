@@ -500,13 +500,25 @@ function App() {
   const sendDiscussionMessage = async (input: DiscussionSendInput): Promise<Discussion | null> => {
     if (!activeProject) return null;
     const projectId = activeProject.id;
-    const key = taskKeys.send(projectId, input.discussionId);
+    // 新讨论先建出来：Codex 的工作区、运行状态和提问都按讨论编号对应。
+    let discussionId = input.discussionId;
+    if (!discussionId) {
+      if (!startTask(taskKeys.send(projectId, null))) return null;
+      try {
+        const created = await window.autoresearch.createDiscussion({ projectId });
+        discussionId = created.discussion.id;
+        patchProject(projectId, (project) => ({ ...project, discussions: created.discussions }));
+        if (activeProjectRef.current === projectId) setActiveDiscussionId(discussionId);
+      } catch (error) { setToast(errorMessage(error)); return null; }
+      finally { endTask(taskKeys.send(projectId, null)); }
+    }
+    const key = taskKeys.send(projectId, discussionId);
     if (!startTask(key)) return null;
-    const pendingKey = discussionKey(projectId, input.discussionId);
+    const pendingKey = discussionKey(projectId, discussionId);
     setDiscussionPending((current) => ({ ...current, [pendingKey]: input.content }));
     setQuestion("");
     try {
-      const result = await window.autoresearch.sendMessage({ projectId, ...input });
+      const result = await window.autoresearch.sendMessage({ projectId, ...input, discussionId });
       // 只更新讨论列表和论文的解析状态；分析稿等其他字段以界面上最新的为准。
       const statusById = new Map(result.papers.map((paper) => [paper.id, paper.status]));
       patchProject(projectId, (project) => ({
@@ -514,10 +526,9 @@ function App() {
         discussions: result.discussions,
         papers: project.papers.map((paper) => statusById.has(paper.id) ? { ...paper, status: statusById.get(paper.id)! } : paper),
       }));
-      if (!input.discussionId && activeProjectRef.current === projectId) setActiveDiscussionId(result.discussion.id);
       return result.discussion;
     } catch (error) {
-      if (activeProjectRef.current === projectId) setQuestion((current) => current || input.content);
+      // 问题已经记进讨论（连同这一轮没完成的原因），不再放回输入框；讨论页结束发送后会重新读取。
       setToast(errorMessage(error));
       return null;
     } finally {
@@ -579,7 +590,7 @@ function App() {
     try {
       const next = await window.autoresearch.selectLlmModel(slot, providerId, model);
       setLlmState(next);
-      setToast(`${slot === "active" ? "分析与讨论" : "Agent"}已切换到 ${selectionLabel(next, next[slot])}`);
+      setToast(`${slot === "active" ? "论文分析" : "Agent"}已切换到 ${selectionLabel(next, next[slot])}`);
     } catch (error) { setToast(errorMessage(error)); throw error; }
   };
   const providerActions: ProviderActions = {
@@ -792,8 +803,8 @@ function SettingsModal({ settings, llmState, providerActions, workspacePath, onC
   return <Modal title="模型与数据设置" onClose={onClose} size="settings"><div className="form-stack settings-form">
     {llmState ? <ProviderSettings state={llmState} {...providerActions} /> : <div className="settings-section"><span className="secure-note"><LoaderCircle className="spin" size={14} />正在读取模型服务商</span></div>}
     {llmState && <section className="settings-section"><div className="settings-section-title"><Sparkles size={15} /><strong>当前使用</strong></div>
-      <p className="settings-help">分析与讨论：<strong>{selectionLabel(llmState, llmState.active)}</strong>　·　Agent：<strong>{selectionLabel(llmState, llmState.agent)}</strong>。在顶栏右上角切换。论文分析和研究讨论只调用模型；论文页 Codex 和实验复现可以读写数据目录、联网，遇到需要你决定的事会先弹出问题。</p>
-      <div className="modal-actions modal-actions--split"><button type="button" className="button button--small" disabled={busy} onClick={onTest}>{busy ? <LoaderCircle className="spin" size={14} /> : <CircleAlert size={14} />}测试分析与讨论模型</button>{status && <span className={`settings-status ${status.startsWith("连接正常") ? "is-success" : ""}`}>{status}</span>}</div>
+      <p className="settings-help">论文分析：<strong>{selectionLabel(llmState, llmState.active)}</strong>　·　Agent：<strong>{selectionLabel(llmState, llmState.agent)}</strong>。在顶栏右上角切换。论文分析只调用模型；研究讨论、论文页 Codex 和实验复现由 Codex 执行，可以联网、读文件、运行命令，遇到需要你决定的事会先弹出问题。研究讨论只能写各自的讨论工作区。</p>
+      <div className="modal-actions modal-actions--split"><button type="button" className="button button--small" disabled={busy} onClick={onTest}>{busy ? <LoaderCircle className="spin" size={14} /> : <CircleAlert size={14} />}测试论文分析模型</button>{status && <span className={`settings-status ${status.startsWith("连接正常") ? "is-success" : ""}`}>{status}</span>}</div>
     </section>}
     <form className="form-stack" onSubmit={onSave}>
       <section className="settings-section"><div className="settings-section-title"><FolderOpen size={15} /><strong>研究数据目录</strong></div><div className="workspace-path-control"><div className="workspace-path" title={workspacePath}>{workspacePath}</div><button type="button" className="button button--small" disabled={workspaceBusy} onClick={onChooseWorkspace}>{workspaceBusy ? <LoaderCircle className="spin" size={14} /> : <FolderOpen size={14} />}选择目录</button></div><p className="settings-help">切换后会打开所选目录中的课题；原目录的数据会保留，不会自动搬移。</p></section>

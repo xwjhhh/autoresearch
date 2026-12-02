@@ -192,7 +192,7 @@ export class LlmService {
     await this.deleteKey(providerId);
   }
 
-  /** slot: "active"（论文分析、讨论）或 "agent"（论文 Codex、实验复现）。 */
+  /** slot: "active"（论文分析）或 "agent"（研究讨论、论文 Codex、实验复现）。 */
   async select(slot, { providerId, model = "" }) {
     if (slot !== "active" && slot !== "agent") throw new Error("模型选择位置无效。");
     const llm = await this.load();
@@ -250,7 +250,7 @@ export class LlmService {
     catch { return ""; }
   }
 
-  /** 一次性调用（论文分析、讨论）。返回 { content, source }。 */
+  /** 一次性调用（论文分析）。返回 { content, source }。 */
   async complete(messages, options = {}) {
     const llm = await this.load();
     const connection = await this.connectionFor(options.selection ?? llm.active);
