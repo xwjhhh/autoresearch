@@ -1,9 +1,10 @@
 // 设计实验的代码版本：工作目录建一个本地 Git 仓库，基线提交打上 ar-baseline 标签；
 // 每个后台任务启动前提交一次，任务记录里保存提交号，结果就能对应到具体代码。
 // 机器上没有 Git 时所有方法安静地返回 null / false，实验照常运行，只是没有版本记录。
-import { execFile } from "node:child_process";
+import { execFile as execFileDefault } from "node:child_process";
 import { appendFile, lstat, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 export const BASELINE_TAG = "ar-baseline";
 
@@ -27,16 +28,18 @@ checkpoints/
 `;
 
 export class WorkspaceGit {
-  constructor({ gitPath = "git", env = process.env, maxFileBytes = 20 * 1024 * 1024 } = {}) {
+  constructor({ gitPath = "git", env = process.env, maxFileBytes = 20 * 1024 * 1024, execFile = execFileDefault, platform = process.platform } = {}) {
     this.gitPath = gitPath;
     this.env = env;
     this.maxFileBytes = maxFileBytes;
+    this.execFile = execFile;
+    this.platform = platform;
     this.availability = null;
   }
 
-  run(cwd, args, { maxBuffer = 16 * 1024 * 1024 } = {}) {
-    return new Promise((resolvePromise, reject) => {
-      execFile(this.gitPath, ["-C", cwd, "-c", "core.autocrlf=false", "-c", "core.quotepath=false", ...args], {
+  async run(cwd, args, { maxBuffer = 16 * 1024 * 1024 } = {}) {
+    const execute = () => new Promise((resolvePromise, reject) => {
+      this.execFile(this.gitPath, ["-C", cwd, "-c", "core.autocrlf=false", "-c", "core.quotepath=false", ...args], {
         windowsHide: true,
         maxBuffer,
         env: { ...this.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
@@ -47,11 +50,18 @@ export class WorkspaceGit {
         } else resolvePromise(String(stdout));
       });
     });
+    try {
+      return await execute();
+    } catch (error) {
+      if (this.platform !== "win32" || error?.code !== "EPERM" || error.syscall !== "spawn") throw error;
+      await delay(100);
+      return execute();
+    }
   }
 
   async available() {
     if (this.availability === null) {
-      this.availability = await new Promise((done) => execFile(this.gitPath, ["--version"], { windowsHide: true }, (error) => done(!error)));
+      this.availability = await new Promise((done) => this.execFile(this.gitPath, ["--version"], { windowsHide: true }, (error) => done(!error)));
     }
     return this.availability;
   }
