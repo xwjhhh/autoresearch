@@ -91,7 +91,7 @@ function EnvironmentPreview() {
     packages: state.packages, experiments, request: state.request, history: state.history,
     onNotice: pushNotice,
     onCreate: async (input) => {
-      await simulate("create", (current) => ({ ...current, scenario: "ready", environment: { ...input, prefix: prefixFor(projectKey), revision: 1, checkedAt: "刚刚 · 演示", diskUsage: "待实际检测" }, packages: [{ name: "python", version: input.pythonVersion, source: "conda", purpose: "Python 解释器" }, { name: "pip", version: "示例版本", source: "conda", purpose: "依赖安装工具" }], request: null, history: [{ id: String(Date.now()), title: "创建并绑定课题 Conda 环境", detail: `Python ${input.pythonVersion}，其余依赖按实验需求统一确认。`, revision: 1, time: "刚刚" }] }));
+      await simulate("create", (current) => ({ ...current, scenario: "ready", environment: { ...input, revision: 1, checkedAt: "刚刚 · 演示", diskUsage: "待实际检测" }, packages: [{ name: "python", version: input.pythonVersion, source: "conda", purpose: "Python 解释器" }, { name: "pip", version: "示例版本", source: "conda", purpose: "依赖安装工具" }], request: null, history: [{ id: String(Date.now()), title: "创建并绑定课题 Conda 环境", detail: `Python ${input.pythonVersion}，其余依赖按实验需求统一确认。`, revision: 1, time: "刚刚" }] }));
       pushNotice("已演示创建与绑定，没有创建真实环境。");
     },
     onBind: async (input) => {

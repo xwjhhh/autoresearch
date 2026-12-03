@@ -82,3 +82,4 @@
 - [#2] 隐藏窗口通过 BrowserWindow.capturePage 截到旧帧 → 渲染器已更新但隐藏窗口截图仍显示前一帧 → 验证动态界面时等待状态稳定，并用 Playwright 的 page.screenshot 核对当前画面。
 - [#4] Windows 修改后差异显示全文件重写 → 工作区换行变成 CRLF，索引使用 LF → 用 `git ls-files --eol` 核对，仅恢复本轮改动文件的原有换行，再跑 `git diff --check`。
 - [#6] Electron 测试里的嵌套 Git 工作区超过 Windows 路径限制 → 输出目录和场景名叠加过长 → 涉及工作区 Git 的场景用短的 `AUTORESEARCH_E2E_OUTPUT` 路径并缩短测试名。
+- [#8] Windows 全量单测偶发文件操作报 `EPERM` 或 `EBUSY`，单独复跑通过 → 高并发下临时文件操作不稳定 → 先单独复跑失败项，再降低测试进程并发重跑全量，不改产品逻辑来掩盖偶发失败。

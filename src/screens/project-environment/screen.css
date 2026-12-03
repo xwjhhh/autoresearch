@@ -153,7 +153,6 @@
 .pe-form input:not([type=radio]):not([type=hidden]), .pe-form select { width: 100%; min-width: 0; min-height: 37px; padding: 8px 10px; border: 1px solid #dce5d4; border-radius: 5px; color: #466539; background: #fff; font-size: 11px; }
 .pe-form small { color: #9ba78d; font-size: 9px; line-height: 1.7; }
 .pe-form-grid { display: grid; grid-template-columns: 1.2fr 1fr; gap: 15px; }
-.pe-readonly-path { display: block; padding: 11px; border: 1px solid #e6ecde; border-radius: 5px; background: #f7faf2; color: #879d74; font: 9px/1.7 var(--mono); overflow-wrap: anywhere; }
 .pe-dialog-note { display: flex; align-items: flex-start; gap: 8px; border-radius: 5px; padding: 12px; background: #f3f7ec; color: #91a17f; margin: 0; }
 .pe-dialog-note > svg { flex: none; margin-top: 2px; }
 .pe-dialog-note > p, .pe-dialog-note > span { margin: 0; color: #91a17f; font-size: 10px; line-height: 1.8; }

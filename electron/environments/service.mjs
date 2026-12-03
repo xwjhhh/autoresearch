@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, realpath, rename, stat, writeFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { promisify } from "node:util";
 import { isProjectId } from "../project-directories.mjs";
 import { buildJobEnv } from "../experiments/service.mjs";
@@ -204,17 +204,20 @@ export class ProjectEnvironmentService {
       if (entry.environment) throw new Error("课题已绑定环境，不会重复创建；需要更换时请绑定已有环境。");
       const name = String(input.name || "").trim();
       if (!name || name.length > 50 || !/^3\.(?:9|10|11|12|13|14)$/.test(input.pythonVersion)) throw new Error("环境名称或 Python 版本无效。");
+      const target = input.prefix == null ? join(entry.directory, "conda") : String(input.prefix).trim();
+      if (!isAbsolute(target) || (process.platform === "win32" && parse(target).root.length === 1)) throw new Error("环境保存位置必须是绝对路径。");
+      const prefix = resolve(target);
+      try { await lstat(prefix); throw new Error("目标目录已经存在。请检查之前创建的环境并使用“绑定已有环境”，不会覆盖或删除该目录。"); } catch (error) { if (error.code !== "ENOENT") throw error; }
+      await this.uniqueBinding(entry, prefix);
       const conda = await this.discover(input.condaExecutable);
       if (!conda) throw new Error("未找到 Conda。");
-      const prefix = join(entry.directory, "conda");
-      try { await stat(prefix); throw new Error("目标目录已经存在。请检查之前创建的环境并使用“绑定已有环境”，不会覆盖或删除该目录。"); } catch (error) { if (error.code !== "ENOENT") throw error; }
       await progress(25);
       await this.run(conda.executable, ["create", "--prefix", prefix, `python=${input.pythonVersion}`, "pip", "--yes", "--json"], { timeout: 30 * 60_000 });
       await progress(80);
       const inspected = await this.inspect(prefix, conda);
       entry.environment = { name, prefix: inspected.prefix, condaExecutable: conda.executable, pythonVersion: inspected.pythonVersion, architecture: inspected.architecture, revision: 1, checkedAt: now(), diskUsage: "未统计" };
       entry.packages = inspected.packages;
-      await this.record(entry, "创建课题 Conda 环境", `Python ${input.pythonVersion}，使用固定课题 ID 保存；不为单个实验创建环境。`);
+      await this.record(entry, "创建课题 Conda 环境", `Python ${input.pythonVersion}；所有课题实验复用此环境。`);
     });
   }
   async check(projectId) {

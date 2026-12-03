@@ -54,6 +54,7 @@ export interface EnvironmentCreateInput {
   name: string;
   pythonVersion: string;
   condaExecutable: string;
+  prefix: string;
 }
 
 export interface EnvironmentBindInput {

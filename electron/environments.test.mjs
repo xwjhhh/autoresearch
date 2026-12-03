@@ -364,6 +364,27 @@ test("creates one mocked Conda prefix per project and rejects cross-project shar
   }
 });
 
+test("创建环境时拒绝相对路径、空白路径和已存在的目录", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "autoresearch-env-path-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const projectId = randomUUID();
+  const existing = join(root, "existing");
+  await mkdir(existing);
+  const marker = join(existing, "keep.txt");
+  await writeFile(marker, "keep");
+  const service = new ProjectEnvironmentService({
+    dataRoot: () => root,
+    project: async () => ({ title: "RSI" }),
+    run: async () => assert.fail("路径不合法时不能运行 Conda"),
+  });
+  const input = { name: "ar-rsi", pythonVersion: "3.11" };
+  for (const prefix of ["env/conda", "  ", ...(process.platform === "win32" ? ["\\env\\conda"] : [])]) {
+    await assert.rejects(service.create(projectId, { ...input, prefix }), /必须是绝对路径/);
+  }
+  await assert.rejects(service.create(projectId, { ...input, prefix: existing }), /目标目录已经存在/);
+  assert.equal(await readFile(marker, "utf8"), "keep");
+});
+
 test("requires a configured project environment for execution and locks mutations while leased", async () => {
   const root = await mkdtemp(join(tmpdir(), "autoresearch-env-lock-"));
   const projectId = randomUUID();
