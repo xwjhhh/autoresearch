@@ -56,6 +56,10 @@
 
 ## 写代码的习惯
 
+- 课题、论文、设想、设置这类 JSON 数据一律通过 `main.mjs` 的 `readJson` / `writeJson`（即 `electron/data-store.mjs`）读写，不要直接 `writeFile` 覆盖。改数据格式时把 `DATA_SCHEMA_VERSION` 加 1，在 `migrations` 里补升级步骤并写测试。
+- 主进程里值得事后排查的失败和关键操作用 `appLog.info/warn/error(事件名, 数据)` 记录；不要记录对话内容和密钥。
+- 每个面向研究者的改进在 `electron/diagnostics.mjs` 的 `FEATURES` 里加一项，设置页和诊断包会列出来。
+
 - 主进程代码是 ESM（`.mjs`），渲染进程是 React + TypeScript。沿用周围代码的紧凑写法，不要引入新的格式风格。
 - 界面文字、错误信息、测试名称都用中文。
 - 尽量不加新依赖。改了 `package-lock.json`，平台验证会重新 `npm ci`，明显变慢。

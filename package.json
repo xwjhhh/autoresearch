@@ -1,13 +1,14 @@
 {
   "name": "autoresearch-desktop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Local-first research workspace with literature discussion and idea review",
   "author": "AutoResearch",
   "private": true,
   "type": "module",
   "main": "electron/main.mjs",
   "scripts": {
-    "build": "tsc --noEmit && vite build",
+    "postinstall": "node electron/patch-codex-sdk.mjs --lenient",
+    "build": "node scripts/write-build-info.mjs && tsc --noEmit && vite build",
     "start": "electron .",
     "test": "node scripts/test-unit.mjs",
     "test:codex-protocol": "node scripts/check-codex-app-server.mjs",

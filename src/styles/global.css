@@ -263,3 +263,8 @@ button:disabled { cursor: not-allowed !important; opacity: .58; }
 /* 顶栏搜索的快捷键提示 */
 .search-kbd { flex: none; padding: 0 4px; color: #6c7a77; border: 1px solid #dfe5e0; border-radius: 3px; background: #fff; font: 10px var(--mono); line-height: 16px; }
 .search-wrap:focus-within .search-kbd { display: none; }
+.settings-features { display: grid; gap: 3px; margin: 4px 0 2px; padding: 0; list-style: none; color: #46554e; font-size: 10px; }
+.settings-features li { display: flex; align-items: center; gap: 5px; }
+.settings-features svg { color: #648b77; flex: none; }
+.settings-warning { color: #a3602b; }
+.settings-actions-row { display: inline-flex; gap: 6px; }

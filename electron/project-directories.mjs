@@ -19,7 +19,14 @@ export function projectDirectoryName(title, projectId) {
   return `${readable}--${projectId}`;
 }
 
-export async function discoverProjectDirectories(projectsRoot) {
+/**
+ * 找出数据目录里的全部课题。
+ * @param {string} projectsRoot
+ * @param {{ read?: (file: string) => Promise<any>, onError?: (root: string, error: Error) => void }} [options]
+ *   read：读取 project.json（应用里用带备份恢复的 DataStore）；onError：某个课题读不出来时调用并跳过它，
+ *   一个坏课题不再让整个工作区打不开。没有 onError 时保持原来的行为，直接抛出。
+ */
+export async function discoverProjectDirectories(projectsRoot, { read = async (file) => JSON.parse(await readFile(file, "utf8")), onError } = {}) {
   const entries = await readdir(projectsRoot, { withFileTypes: true });
   const projects = [];
   for (const entry of entries) {
@@ -27,10 +34,13 @@ export async function discoverProjectDirectories(projectsRoot) {
     const root = join(projectsRoot, entry.name);
     let project;
     try {
-      project = JSON.parse(await readFile(join(root, "project.json"), "utf8"));
+      project = await read(join(root, "project.json"));
+      if (project === null || project === undefined) continue;
     } catch (error) {
       if (error.code === "ENOENT") continue;
-      throw error;
+      if (!onError) throw error;
+      onError(root, error);
+      continue;
     }
     if (isProjectId(project?.id)) projects.push({ project, root });
   }

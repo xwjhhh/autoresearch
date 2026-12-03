@@ -31,3 +31,5 @@ versions/*/windows/*.exe
 *.sqlite
 *.db
 api-key.bin
+# 构建时生成：版本、提交和构建时间
+electron/build-info.json

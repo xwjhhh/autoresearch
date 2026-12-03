@@ -10,7 +10,7 @@ import { resolveDefaultDataRoot, resolveDefaultEnvironmentRoot } from "./data-pa
 import { discoverProjectDirectories, isProjectId, projectDirectoryName, renameProjectDirectory } from "./project-directories.mjs";
 import { importIntoProject, listProjectFiles, resolveProjectEntry } from "./project-files.mjs";
 import { getCodexSdkStatus, runCodexSdk } from "./codex-sdk.mjs";
-import { runCodexAppServer } from "./codex-app-server.mjs";
+import { resolveAppServer, runCodexAppServer } from "./codex-app-server.mjs";
 import { searchChunks, termsFor } from "./retrieval.mjs";
 import { isCcswitchHealthy, readCodexProviderRuntimeConfig } from "./codex-config.mjs";
 import { LlmService } from "./llm/service.mjs";
@@ -25,6 +25,10 @@ import { parseLaunchProfile } from "./launch-profile.mjs";
 import { ChatAttachments, attachmentMetadata, localAttachmentPrompt } from "./chat-attachments.mjs";
 import { DiscussionStore, assertDiscussionId } from "./discussions.mjs";
 import { DiscussionWorkspace, activityFromEvent, buildDiscussionPrompt, extractCodeLinks, recordActivity } from "./discussion-agent.mjs";
+import { DataStore } from "./data-store.mjs";
+import { AppLog } from "./app-log.mjs";
+import { FEATURES, buildInfo, codexVersion, diagnosticReport, summarizeCodexConfig } from "./diagnostics.mjs";
+import { parse as parseToml } from "smol-toml";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const isDev = process.argv.includes("--dev");
@@ -33,6 +37,68 @@ if (launch.profile) {
   mkdirSync(launch.profile, { recursive: true });
   app.setPath("userData", launch.profile);
 }
+
+// 运行日志：用户数据目录的 logs/main.log，按大小滚动。设置 → 关于与诊断 可以打开目录或导出诊断包。
+const logDir = join(app.getPath("userData"), "logs");
+const appLog = new AppLog({ dir: logDir, mirror: isDev });
+const build = buildInfo(here, { preferGit: !app.isPackaged });
+appLog.info("app.start", {
+  version: app.getVersion(), commit: build.commit, dirty: build.dirty, packaged: app.isPackaged, preview: Boolean(launch.preview),
+  electron: process.versions.electron, platform: process.platform, arch: process.arch, features: FEATURES.map((feature) => feature.id),
+});
+
+// 读写失败或从备份恢复的数据，窗口出来后统一提醒一次，同时写进日志和诊断包。
+const dataProblems = [];
+let dataNoticeTimer = null;
+function noteDataProblem(problem) {
+  dataProblems.push({ ...problem, at: new Date().toISOString(), shown: false });
+  scheduleDataNotice();
+}
+function scheduleDataNotice() {
+  if (dataNoticeTimer || !mainWindow || mainWindow.isDestroyed()) return;
+  dataNoticeTimer = setTimeout(() => {
+    dataNoticeTimer = null;
+    const pending = dataProblems.filter((problem) => !problem.shown);
+    if (!pending.length || !mainWindow || mainWindow.isDestroyed()) return;
+    for (const problem of pending) problem.shown = true;
+    void dialog.showMessageBox(mainWindow, {
+      type: "warning", title: "AutoResearch 数据提醒", noLink: true, buttons: ["知道了", "打开日志目录"], defaultId: 0, cancelId: 0,
+      message: pending.some((problem) => problem.kind === "skipped") ? "有数据文件读不出来，相关内容暂时没有显示" : "有数据文件损坏，已经用备份恢复",
+      detail: pending.map((problem) => `· ${problem.kind === "skipped" ? "已跳过" : "已恢复"}：${problem.path}${problem.message ? `\n  ${problem.message}` : ""}`).join("\n").slice(0, 3000),
+    }).then(({ response }) => { if (response === 1) void shell.openPath(logDir); }).catch(() => {});
+  }, 1500);
+}
+const dataStore = new DataStore({
+  log: (level, event, data) => appLog[level]?.(event, data),
+  onRecovered: ({ path, corruptCopy }) => noteDataProblem({ kind: "recovered", path, message: `损坏的文件保留为 ${corruptCopy}` }),
+});
+
+// 全局异常：记进日志。主进程未捕获的异常还会弹一次说明，告诉研究者日志在哪里。
+let fatalShown = false;
+process.on("uncaughtException", (error) => {
+  appLog.error("process.uncaught-exception", { error });
+  if (fatalShown) return;
+  fatalShown = true;
+  try { dialog.showErrorBox("AutoResearch 出现了未处理的错误", `${error?.message ?? error}\n\n详细信息已写入日志：${logDir}\n可以在“模型与数据设置 → 关于与诊断”导出诊断包。`); } catch { /* 应用还没准备好 */ }
+});
+process.on("unhandledRejection", (reason) => appLog.error("process.unhandled-rejection", { reason: reason instanceof Error ? reason : String(reason) }));
+app.on("render-process-gone", (_event, _contents, details) => appLog.error("renderer.gone", details));
+app.on("child-process-gone", (_event, details) => appLog.warn("child-process.gone", details));
+
+// 所有界面接口统一记录失败和慢调用，排查“点了没反应”时能看到是哪个接口、报了什么错。
+const registerIpcHandler = ipcMain.handle.bind(ipcMain);
+ipcMain.handle = (channel, handler) => registerIpcHandler(channel, async (event, ...args) => {
+  const started = Date.now();
+  try {
+    const result = await handler(event, ...args);
+    const ms = Date.now() - started;
+    if (ms > 15_000) appLog.info("ipc.slow", { channel, ms });
+    return result;
+  } catch (error) {
+    appLog.warn("ipc.error", { channel, ms: Date.now() - started, error });
+    throw error;
+  }
+});
 let iterations;
 let iterationDriftTimer;
 let dataRoot;
@@ -63,6 +129,23 @@ function emitPaperAgentState(projectId, paperId) {
 }
 /** 正在运行的研究讨论 Codex：每个讨论同时只跑一轮，可停止、可回答问题，进展推给界面。 */
 const discussionAgentRuns = new Map();
+async function runResearchAgent(scope, prompt, options) {
+  const summary = {
+    scope, runtime: "sdk", model: options.model ?? "跟随 Codex 配置",
+    effort: options.reasoningEffort ?? "默认", sandbox: options.sandboxMode, resumed: Boolean(options.threadId),
+  };
+  appLog.info("agent.turn-start", summary);
+  const started = Date.now();
+  try {
+    const result = await runCodexSdk(prompt, options);
+    appLog.info("agent.turn-end", { ...summary, ms: Date.now() - started });
+    return result;
+  } catch (error) {
+    const stopped = Boolean(options.signal?.aborted);
+    appLog[stopped ? "info" : "warn"]("agent.turn-failed", { ...summary, ms: Date.now() - started, stopped, errorName: error?.name, errorCode: error?.code });
+    throw error;
+  }
+}
 const discussionKey = (projectId, discussionId) => `${projectId}:${discussionId}`;
 
 function discussionAgentState(projectId, discussionId) {
@@ -75,14 +158,9 @@ function emitDiscussionAgentState(projectId, discussionId) {
 }
 const aiCallContext = new AsyncLocalStorage();
 
-const readJson = async (path, fallback) => {
-  try { return JSON.parse(await readFile(path, "utf8")); }
-  catch (error) { if (error.code === "ENOENT") return fallback; throw error; }
-};
-const writeJson = async (path, value) => {
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-};
+// 课题、论文、设想和设置都经过 DataStore：原子写入、损坏时用备份恢复、带数据版本号（见 data-store.mjs）。
+const readJson = (path, fallback, options) => dataStore.read(path, fallback, options);
+const writeJson = (path, value, options) => dataStore.write(path, value, options);
 const assertProjectId = (projectId) => {
   if (!isProjectId(projectId)) throw new Error("课题编号无效。");
   return projectRoots.get(projectId) ?? join(projectsRoot, projectId);
@@ -272,7 +350,14 @@ async function parsePdf(path, paperId, sourcePdfSha256) {
 
 async function workspaceLoad() {
   await mkdir(projectsRoot, { recursive: true });
-  const found = await discoverProjectDirectories(projectsRoot);
+  const found = await discoverProjectDirectories(projectsRoot, {
+    read: (file) => dataStore.read(file, null),
+    // 一个课题的 project.json 坏了且没有备份：跳过它，其余课题照常打开，并提醒研究者。
+    onError: (root, error) => {
+      appLog.error("project.skipped", { root, error });
+      noteDataProblem({ kind: "skipped", path: join(root, "project.json"), message: error.message });
+    },
+  });
   const seenIds = new Set();
   for (const { project, root } of found) {
     if (seenIds.has(project.id)) throw new Error(`发现重复的课题编号：${project.id}`);
@@ -314,7 +399,7 @@ async function projectHasRunningWork(projectRoot, projectId) {
     for (const item of experiments) {
       if (!item.isDirectory() || !/^exp_\d{3,}$/.test(item.name)) continue;
       const experimentRoot = join(categoryRoot, item.name);
-      const experiment = await readJson(join(experimentRoot, "experiment.json"), null);
+      const experiment = await readJson(join(experimentRoot, "experiment.json"), null, { versioned: false });
       if (experiment?.agent === "working" || experiment?.agent === "waiting") return true;
       const jobsRoot = join(experimentRoot, "jobs");
       const jobs = await readdir(jobsRoot).catch((error) => {
@@ -323,7 +408,7 @@ async function projectHasRunningWork(projectRoot, projectId) {
       });
       for (const name of jobs) {
         if (!/^job_\d{3,}\.json$/.test(name)) continue;
-        const job = await readJson(join(jobsRoot, name), null);
+        const job = await readJson(join(jobsRoot, name), null, { versioned: false });
         if (job?.status === "running") return true;
       }
     }
@@ -611,6 +696,7 @@ async function runCodexOnce(messages, options = {}) {
 
 const llmService = new LlmService({
   settingsPath,
+  store: dataStore,
   keysDir: providerKeysDir,
   legacyKeyPath: secretPath,
   secrets: {
@@ -1247,7 +1333,7 @@ async function sendMessage({ projectId, discussionId, content, attachmentIds, pa
       runAsNode: !process.env.AUTORESEARCH_NODE_PATH && Boolean(process.versions.electron),
     });
     channel.start();
-    const result = await runCodexSdk(prompt + localAttachmentPrompt(attachments), {
+    const result = await runResearchAgent("discussion", prompt + localAttachmentPrompt(attachments), {
       codexHome,
       workingDirectory: workspace.directory,
       imagePaths: attachments.filter((item) => item.mediaType).map((item) => item.path),
@@ -1436,7 +1522,7 @@ async function sendPaperAgentMessage({ projectId, paperId, content, attachmentId
       runAsNode: !process.env.AUTORESEARCH_NODE_PATH && Boolean(process.versions.electron),
     });
     channel.start();
-    const result = await runCodexSdk(prompt + localAttachmentPrompt(attachments), {
+    const result = await runResearchAgent("paper", prompt + localAttachmentPrompt(attachments), {
       codexHome,
       workingDirectory: dataRoot,
       imagePaths: attachments.filter((file) => file.mediaType).map((file) => file.path),
@@ -1656,7 +1742,7 @@ experiments = new ExperimentLab({
       AUTORESEARCH_QUESTION_ANSWERS: join(workingDirectory, ".ar", "conversations", conversationId, "question-answers"),
     };
     if (!process.env.AUTORESEARCH_NODE_PATH && process.versions.electron) questionEnv.ELECTRON_RUN_AS_NODE = "1";
-    return runCodexSdk(prompt, {
+    return runResearchAgent("experiment", prompt, {
       codexHome,
       workingDirectory,
       env,
@@ -1698,7 +1784,58 @@ experiments = new ExperimentLab({
 // 这些文件在 Windows 上“打开”就会执行，只在资源管理器里定位。
 const executableExtensions = /\.(?:exe|com|bat|cmd|ps1|psm1|vbs|vbe|js|jse|mjs|cjs|wsf|wsh|msi|msp|lnk|scr|hta|jar|reg|cpl|sh|py|pyw|pl|rb)$/i;
 
+/** 诊断包：版本、构建、已包含的改进、Codex 和模型配置概要、正在进行的工作、数据恢复记录、最近日志。 */
+async function collectDiagnostics() {
+  const settled = async (promise, fallback) => { try { return await promise; } catch { return fallback; } };
+  const status = getCodexSdkStatus({ codexHome });
+  const [version, configText, agent, settings, appServer, entries] = await Promise.all([
+    settled(codexVersion(status.cliPath), ""),
+    settled(readFile(codexConfigPath, "utf8"), ""),
+    settled(llmService.agentRuntime(), { label: "读取失败" }),
+    settled(currentSettings(), {}),
+    resolveAppServer().then(() => "是", () => "否"),
+    settled(Promise.all([...experiments.entries.values()].map((entry) => entry.catch(() => null))), []),
+  ]);
+  const runningJobs = entries.flatMap((entry) => [...(entry?.jobs.values() ?? [])].filter((job) => job.status === "running"));
+  return diagnosticReport({
+    app: { version: app.getVersion(), packaged: app.isPackaged, dataRoot, userData: app.getPath("userData"), logDir, exePath: process.execPath },
+    build,
+    codex: {
+      cliPath: status.cliPath, version, home: codexHome, appServer,
+      runtime: "研究使用 SDK；应用迭代按任务设置运行",
+      config: summarizeCodexConfig(configText, parseToml),
+    },
+    agent: { label: agent.label, model: agent.model, baseUrl: agent.configOverrides?.model_providers?.autoresearch?.base_url },
+    settings,
+    activity: {
+      论文分析: activePaperAnalyses.size, 论文页_Codex: paperAgentRuns.size, 研究讨论: discussionAgentRuns.size,
+      实验_agent_回合: entries.reduce((count, entry) => count + [...(entry?.conversations.values() ?? [])].filter((runtime) => runtime.turn).length, 0),
+      运行中的后台任务: runningJobs.map((job) => `${job.id} ${job.name}（${job.runner ?? "node"}，开始于 ${job.startedAt}）`).join("；") || "无",
+    },
+    recovered: dataStore.recovered,
+    problems: dataProblems,
+    logText: appLog.tail(),
+  });
+}
+
 function registerHandlers() {
+  ipcMain.handle("diagnostics:info", () => ({ version: app.getVersion(), build, features: FEATURES, logDir }));
+  ipcMain.handle("diagnostics:open-logs", async () => {
+    await mkdir(logDir, { recursive: true });
+    const error = await shell.openPath(logDir);
+    if (error) throw new Error(error);
+    return true;
+  });
+  ipcMain.handle("diagnostics:export", async () => {
+    const name = `AutoResearch-诊断-${new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "")}.txt`;
+    const options = { title: "导出诊断信息", defaultPath: join(app.getPath("desktop"), name), filters: [{ name: "文本文件", extensions: ["txt"] }] };
+    const { canceled, filePath } = mainWindow ? await dialog.showSaveDialog(mainWindow, options) : await dialog.showSaveDialog(options);
+    if (canceled || !filePath) return null;
+    await writeFile(filePath, await collectDiagnostics(), "utf8");
+    appLog.info("diagnostics.exported", { path: filePath });
+    shell.showItemInFolder(filePath);
+    return { path: filePath };
+  });
   for (const [channel, handler] of Object.entries({
     "project-environment:get": ({ projectId }) => environments.get(projectId),
     "project-environment:create": ({ projectId, input }) => environments.create(projectId, input),
@@ -1941,6 +2078,17 @@ function createWindow() {
   if (isDev) void mainWindow.loadURL("http://127.0.0.1:5173");
   else void mainWindow.loadFile(join(here, "../dist/index.html"));
   mainWindow.on("closed", () => { mainWindow = undefined; });
+  mainWindow.on("unresponsive", () => appLog.warn("window.unresponsive"));
+  mainWindow.on("responsive", () => appLog.info("window.responsive"));
+  mainWindow.webContents.on("did-fail-load", (_event, code, description, url) => appLog.error("window.load-failed", { code, description, url }));
+  mainWindow.webContents.on("preload-error", (_event, path, error) => appLog.error("window.preload-error", { path, error }));
+  // 界面里的报错（含未捕获异常）也记进日志。兼容新旧两种事件参数。
+  mainWindow.webContents.on("console-message", (event, level, message, line, sourceId) => {
+    const severity = event?.level ?? level;
+    if (severity !== "error" && severity !== 3) return;
+    appLog.warn("renderer.console-error", { message: event?.message ?? message, line: event?.lineNumber ?? line, source: event?.sourceId ?? sourceId });
+  });
+  mainWindow.webContents.once("did-finish-load", scheduleDataNotice);
 }
 
 if (!app.requestSingleInstanceLock()) {
@@ -2052,6 +2200,11 @@ if (!app.requestSingleInstanceLock()) {
     }
     createWindow();
     app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+    appLog.info("app.ready", { dataRoot, projects: workspace.projects.length });
+  }).catch((error) => {
+    appLog.error("app.start-failed", { error });
+    dialog.showErrorBox("AutoResearch 无法启动", `${error?.message ?? error}\n\n详细信息已写入日志：${logDir}\n请把这个目录里的 main.log 发给开发者。`);
+    app.exit(1);
   });
   app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
 }
@@ -2063,7 +2216,8 @@ app.on("before-quit", (event) => {
   stoppingSafely = true;
   clearInterval(iterationDriftTimer);
   // 先持久化 agent 的中断状态；后台任务保持独立运行。
+  appLog.info("app.quit");
   void Promise.all([experiments.stopAll(), iterations?.shutdown()])
-    .catch((error) => console.error("Unable to persist interrupted research work:", error))
+    .catch((error) => appLog.error("app.quit-save-failed", { error }))
     .finally(() => app.quit());
 });

@@ -136,5 +136,9 @@ contextBridge.exposeInMainWorld("autoresearch", {
   listLlmModels: (payload) => invoke("llm:models", payload),
   testLlmModel: (providerId, model) => invoke("llm:test", { providerId, model }),
   getWorkspacePath: () => invoke("workspace:path"),
+  // 关于与诊断
+  diagnosticsInfo: () => invoke("diagnostics:info"),
+  exportDiagnostics: () => invoke("diagnostics:export"),
+  openLogs: () => invoke("diagnostics:open-logs"),
 });
 

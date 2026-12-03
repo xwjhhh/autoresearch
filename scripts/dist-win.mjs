@@ -34,6 +34,8 @@ try {
   const existingStage = await realpath(stagingDirectory).catch((error) => { if (error.code === "ENOENT") return null; throw error; });
   if (existingStage && existingStage !== stagingDirectory) throw new Error("Windows 临时构建目录不能是链接。");
   await run(...npmCommand(["run", "build"]));
+  // 打包前确认 Codex SDK 已打上隐藏命令行窗口的补丁；打不上就停止，不发出会闪黑窗的安装包。
+  await run(process.execPath, [join(root, "electron", "patch-codex-sdk.mjs")]);
   const builder = createRequire(import.meta.url).resolve("electron-builder/cli.js");
   await run(process.execPath, [builder, "--win", "nsis", "--publish", "never", `--config.directories.output=${stagingDirectory}`]);
   const result = await archiveVersion({ ...options, lockHeld: true });

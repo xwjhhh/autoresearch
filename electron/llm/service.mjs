@@ -24,9 +24,11 @@ export class LlmService {
    * @param {() => Promise<object>} deps.readCodexStatus CC Switch / Codex 配置探测，返回 { ccswitch, codexSdk, runtime }
    * @param {(messages: object[], options: object) => Promise<{ content: string }>} deps.runCodexOnce 用 Codex CLI 跑一次纯文本调用
    * @param {typeof fetch} [deps.fetchImpl]
+   * @param {{ read(path: string, fallback: any): Promise<any>, write(path: string, value: any): Promise<void> }} [deps.store]
+   *   设置文件的读写（应用里是带原子写入和备份恢复的 DataStore）；不传时直接读写文件。
    */
-  constructor({ settingsPath, keysDir, legacyKeyPath, secrets, readCodexStatus, runCodexOnce, fetchImpl = fetch, now = Date.now }) {
-    Object.assign(this, { settingsPath, keysDir, legacyKeyPath, secrets, readCodexStatus, runCodexOnce, fetchImpl, now });
+  constructor({ settingsPath, keysDir, legacyKeyPath, secrets, readCodexStatus, runCodexOnce, fetchImpl = fetch, now = Date.now, store = null }) {
+    Object.assign(this, { settingsPath, keysDir, legacyKeyPath, secrets, readCodexStatus, runCodexOnce, fetchImpl, now, store });
     this.cache = null;
     this.keyCache = new Map();
     this.queue = Promise.resolve();
@@ -40,11 +42,13 @@ export class LlmService {
   }
 
   async readFileJson() {
+    if (this.store) return this.store.read(this.settingsPath, {});
     try { return JSON.parse(await readFile(this.settingsPath, "utf8")); }
     catch (error) { if (error.code === "ENOENT") return {}; throw error; }
   }
 
   async writeFileJson(value) {
+    if (this.store) return this.store.write(this.settingsPath, value);
     await mkdir(dirname(this.settingsPath), { recursive: true });
     await writeFile(this.settingsPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
   }

@@ -573,6 +573,14 @@ export interface SearchResult {
 }
 
 /** 通用设置；模型和服务商见 LlmState。 */
+/** 正在运行的程序是哪份代码、包含哪些改进；用于设置页的“关于与诊断”。 */
+export interface DiagnosticsInfo {
+  version: string;
+  build: { commit: string | null; dirty: boolean; builtAt: string | null; source: string };
+  features: { id: string; label: string }[];
+  logDir: string;
+}
+
 export interface ModelSettings {
   reasoningEffort?: CodexReasoningEffort;
   workspacePath?: string;
@@ -735,6 +743,9 @@ export interface DesktopBridge {
   listLlmModels(payload: { providerId?: string; baseUrl?: string; apiKey?: string }): Promise<string[]>;
   testLlmModel(providerId: string, model: string): Promise<{ content: string; source: string }>;
   getWorkspacePath(): Promise<string>;
+  diagnosticsInfo(): Promise<DiagnosticsInfo>;
+  exportDiagnostics(): Promise<{ path: string } | null>;
+  openLogs(): Promise<boolean>;
 }
 
 declare global {

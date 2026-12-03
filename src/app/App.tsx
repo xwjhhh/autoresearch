@@ -5,6 +5,7 @@ import {
   Check,
   ChevronRight,
   CircleAlert,
+  FileText,
   Files,
   FlaskConical,
   FolderOpen,
@@ -24,7 +25,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import type { AnalysisDepth, CodexReasoningEffort, Discussion, ExperimentSummary, Idea, IdeaStatus, LlmState, Message, ModelSettings, Paper, PaperAnalysisProgress, PaperRole, Project, ProjectFileNode, ResearchNote, SearchResult, View, WorkspaceSnapshot } from "../types";
+import type { AnalysisDepth, CodexReasoningEffort, DiagnosticsInfo, Discussion, ExperimentSummary, Idea, IdeaStatus, LlmState, Message, ModelSettings, Paper, PaperAnalysisProgress, PaperRole, Project, ProjectFileNode, ResearchNote, SearchResult, View, WorkspaceSnapshot } from "../types";
 import type { ProjectEnvironmentSnapshot } from "../screens/project-environment/model";
 import { OverviewView } from "../screens/overview/OverviewView";
 import { DiscussionView, type DiscussionSendInput } from "../screens/research-discussion/DiscussionView";
@@ -812,7 +813,42 @@ function SettingsModal({ settings, llmState, providerActions, workspacePath, onC
       <section className="settings-section"><div className="settings-section-title"><Sparkles size={15} /><strong>思考强度</strong></div><label className="effort-setting" htmlFor="reasoning-effort"><span><small>设定 AutoResearch 请求的分析强度；可用档位取决于当前模型。直接调用接口时，高于 high 的档位按 high 发送。</small></span><select id="reasoning-effort" name="reasoningEffort" value={reasoningEffort} onChange={(event) => setReasoningEffort(event.target.value)}><option value="">沿用模型默认值</option>{reasoningEffortChoices.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}</select></label></section>
       <div className="modal-actions"><button type="button" className="button" onClick={onClose}>关闭</button><button className="button button--primary" disabled={busy}><Check size={15} />保存这些设置</button></div>
     </form>
+    <DiagnosticsSection />
   </div></Modal>;
+}
+
+/** 关于与诊断：正在运行的是哪份代码、包含哪些改进；出问题时导出诊断包或打开日志目录。 */
+function DiagnosticsSection() {
+  const [info, setInfo] = useState<DiagnosticsInfo | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState("");
+  useEffect(() => {
+    let mounted = true;
+    window.autoresearch.diagnosticsInfo().then((value) => { if (mounted) setInfo(value); }).catch(() => { if (mounted) setStatus("这个版本还不支持读取构建信息。"); });
+    return () => { mounted = false; };
+  }, []);
+  const run = async (action: () => Promise<unknown>, done: (value: unknown) => string) => {
+    setBusy(true);
+    setStatus("");
+    try { setStatus(done(await action())); }
+    catch (error) { setStatus(errorMessage(error)); }
+    finally { setBusy(false); }
+  };
+  const commit = info?.build.commit ? info.build.commit.slice(0, 8) : "未记录";
+  const interfaceStale = Boolean(info && (info.build.commit ?? null) !== __APP_SOURCE__.commit && info.build.source !== "unknown" && __APP_SOURCE__.commit);
+  return <section className="settings-section" aria-label="关于与诊断"><div className="settings-section-title"><FileText size={15} /><strong>关于与诊断</strong></div>
+    <p className="settings-help">运行版本 {info?.version ?? __APP_VERSION__} · 提交 <code title={info?.build.commit ?? ""}>{commit}</code>{info?.build.dirty ? "（含未提交改动）" : ""}{info?.build.builtAt ? ` · 构建于 ${info.build.builtAt.slice(0, 16).replace("T", " ")}` : ""}</p>
+    {interfaceStale && <p className="settings-help settings-warning">界面和后台不是同一次构建：改完源码后请重新运行 npm run build 并重启应用，或重新安装。</p>}
+    {info && <ul className="settings-features" aria-label="已包含的改进">{info.features.map((feature) => <li key={feature.id}><Check size={12} />{feature.label}</li>)}</ul>}
+    <div className="modal-actions modal-actions--split">
+      <span className="settings-actions-row">
+        <button type="button" className="button button--small" disabled={busy} onClick={() => void run(() => window.autoresearch.exportDiagnostics(), (value) => value ? "诊断信息已导出，已在文件夹中选中。" : "")}>{busy ? <LoaderCircle className="spin" size={14} /> : <FileText size={14} />}导出诊断信息</button>
+        <button type="button" className="button button--small" disabled={busy} onClick={() => void run(() => window.autoresearch.openLogs(), () => "")}><FolderOpen size={14} />打开日志目录</button>
+      </span>
+      {status && <span className="settings-status">{status}</span>}
+    </div>
+    <p className="settings-help">诊断信息包含版本、Codex 和模型配置概要、正在进行的工作和最近日志，不含 API 密钥和对话内容。遇到问题时导出发给开发者即可。</p>
+  </section>;
 }
 
 export default App;

@@ -1,0 +1,44 @@
+# 每次推送到 main、每个合并请求：在 Windows 上安装依赖、类型检查和构建、跑单元测试和场景测试。
+# 不通过就不要打标签发版。
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: 安装依赖
+        run: npm ci
+      - name: 类型检查和构建
+        run: npm run build
+      - name: 单元测试（含历次验收）
+        run: npm test
+      - name: 场景测试（含历次验收）
+        env:
+          AUTORESEARCH_E2E_OUTPUT: ${{ runner.temp }}\e2e
+        run: npm run test:e2e
+      - name: 上传场景测试截图和日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-output
+          path: ${{ runner.temp }}\e2e
+          if-no-files-found: ignore
