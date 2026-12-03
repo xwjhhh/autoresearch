@@ -50,7 +50,7 @@ test("迭代对话可添加文件夹和粘贴图片，附件单独发送后仍�
     await composer.getByRole("button", { name: "发送消息" }).click();
     await expect(desktop.page.locator(".iter-thread").getByRole("button", { name: "查看附件 截图.png" })).toBeVisible();
     await expect(composer.getByRole("button", { name: "发送消息" })).toBeDisabled();
-    const saved = await desktop.page.evaluate(async () => (await window.autoresearch.iterationSnapshot()).tasks[0].messages.at(-1).attachments);
+    const saved = await desktop.page.evaluate(async () => (await window.autoresearch.iterationSnapshot()).tasks[0].messages.findLast((entry) => entry.role === "user").attachments);
     expect(saved.map(({ name }) => name)).toEqual(["示例资料/说明.json", "截图.png"]);
     expect(saved.every((item) => !Object.hasOwn(item, "path"))).toBe(true);
   } finally { await desktop.app.close(); }

@@ -1,8 +1,8 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
-import { ArrowUpRight, ChevronRight, FolderGit2, GitBranch, GitPullRequest, LoaderCircle, Plus, RefreshCw, Settings2 } from "lucide-react";
+import { ArrowUpRight, ChevronRight, FolderGit2, Forward, GitBranch, GitPullRequest, LoaderCircle, Plus, RefreshCw, Settings2 } from "lucide-react";
 import { ChatAttachments, ChatComposer } from "../../components/ChatComposer";
 import type { ChatAttachment } from "../../types";
-import type { IterationAction, IterationSnapshot, IterationStatus, IterationTask } from "./model";
+import type { IterationAction, IterationMessage, IterationSnapshot, IterationStatus, IterationTask } from "./model";
 import "./screen.css";
 
 const states: Record<IterationStatus, string> = {
@@ -13,6 +13,7 @@ const results = { pending: "进行中", success: "通过", failure: "失败", in
 const tabs = ["对话", "改动", "验证", "预览"] as const;
 const short = (commit?: string | null) => commit?.slice(0, 10) ?? "未知";
 const ended = (status: IterationStatus) => ["merged", "abandoned", "anomaly"].includes(status);
+const forwardable = (status: IterationStatus) => ["draft", "spec", "implementing", "verifying", "review"].includes(status);
 const errorText = (error: unknown) => String(error instanceof Error ? error.message : error).replace(/^Error invoking remote method '[^']+': Error: /, "");
 
 function Changes({ task }: { task: IterationTask }) {
@@ -54,16 +55,37 @@ function Verification({ task }: { task: IterationTask }) {
     try { setArtifact({ label, content: await window.autoresearch.iterationArtifact(task.id, id, kind, file), image: kind === "screenshot" }); }
     catch (error) { setError(errorText(error)); }
   }
+  const screenshotButtons = (id: number, screenshots: string[], group: string) => screenshots.map((file) => {
+    const name = file.split(/[\\/]/).at(-1);
+    return <button key={file} className="iter-link iter-shot" type="button" title={file} onClick={() => void show(id, "screenshot", file, `验证 #${id} · ${group} · ${name}`)}>截图 · {name}</button>;
+  });
   return <div className="iter-pane iter-verifications">
     {!task.verifications.length && <p className="iter-muted">确认验收并开始实现后，这里会显示平台验证记录。</p>}
     {[...task.verifications].reverse().map((record, index) => <details key={record.id} className="iter-record" open={index === 0 || undefined}>
-      <summary><strong>验证 #{record.id}</strong><code title={record.sha}>{short(record.sha)}</code><span data-status={record.result}>{results[record.result]}</span><time>{new Date(record.startedAt).toLocaleString("zh-CN")}</time></summary>
+      <summary><strong>验证 #{record.id}</strong><code title={record.sha}>{short(record.sha)}</code><span data-status={record.result}>{record.result === "pending" && record.queued ? "排队中" : results[record.result]}</span><time>{new Date(record.startedAt).toLocaleString("zh-CN")}</time></summary>
       {record.error && <p className="iter-alert">{record.error}</p>}
       {record.steps.map((step) => <div className="iter-step" key={step.logFile}><span title={step.command}>{step.name}</span><span>{(step.durationMs / 1000).toFixed(1)} 秒</span><span>退出码 {step.exitCode}</span><button type="button" className="iter-link" onClick={() => void show(record.id, "log", step.logFile, `验证 #${record.id} · ${step.name}`)}>日志</button></div>)}
-      {record.screenshots.map((file) => <button key={file} className="iter-link iter-shot" type="button" onClick={() => void show(record.id, "screenshot", file, `验证 #${record.id} · ${file}`)}>截图 · {file.split(/[\\/]/).at(-1)}</button>)}
+      <VerificationScreenshots files={record.screenshots} taskNumber={task.number} render={(files, label) => screenshotButtons(record.id, files, label)} />
     </details>)}
     {error && <p className="iter-alert" role="alert">{error}</p>}
     {artifact && <div className="iter-record iter-artifact"><div className="iter-row"><strong>{artifact.label}</strong><button type="button" className="iter-link" onClick={() => setArtifact(undefined)}>关闭</button></div>{artifact.image ? <img src={artifact.content} alt={artifact.label} /> : <pre>{artifact.content}</pre>}</div>}
+  </div>;
+}
+
+function VerificationScreenshots({ files, taskNumber, render }: { files: string[]; taskNumber?: number; render: (files: string[], label: string) => React.ReactNode }) {
+  const acceptance: string[] = [];
+  const regression: string[] = [];
+  for (const file of files) {
+    const parts = file.split(/[\\/]/);
+    const marked = parts.length === 4 && parts[2] === "qa-shots";
+    const legacy = parts.length === 3 && /^(acceptance-|e2e-)/.test(parts[1]);
+    if (!/^\d+$/.test(parts[0]) || (!marked && !legacy)) continue;
+    (taskNumber && parts[1].startsWith(`acceptance-iter-${taskNumber}-`) ? acceptance : regression).push(file);
+  }
+  if (!acceptance.length && !regression.length) return null;
+  return <div className="iter-verification-shots">
+    {acceptance.length > 0 && <section aria-label="本任务验收截图"><strong>本任务验收截图</strong><div>{render(acceptance, "本任务验收")}</div></section>}
+    {regression.length > 0 && <details><summary>回归测试截图（{regression.length}）</summary><div>{render(regression, "回归测试")}</div></details>}
   </div>;
 }
 
@@ -101,8 +123,8 @@ function Trial({ task, disabled, onSubmit }: { task: IterationTask; disabled: bo
   </section>;
 }
 
-type ThreadEntry = {
-  kind: "user" | "agent" | "verify" | "operation";
+type ThreadEntry = Omit<Partial<IterationMessage>, "role"> & {
+  kind: "user" | "agent" | "helper" | "verify" | "operation";
   at: string;
   text: string;
   attachments?: ChatAttachment[];
@@ -125,9 +147,10 @@ function OperationLog({ entries }: { entries: ThreadEntry[] }) {
   </section>;
 }
 
-const threadLabels = { user: "你", agent: "Agent", verify: "验证进度" };
+const threadLabels = { user: "你", agent: "Agent", helper: "答疑 Agent", verify: "验证进度" };
 
-function IterationMessages({ task }: { task: IterationTask }) {
+function IterationMessages({ task, onForward, onSuggest }: { task: IterationTask; onForward?: (messageId: string) => void; onSuggest?: (text: string) => void }) {
+  const answered = new Set(task.messages.filter((entry) => entry.role === "helper" && entry.replyTo).map((entry) => entry.replyTo));
   const entries = [
     ...task.messages.map<ThreadEntry>((entry) => ({ ...entry, kind: entry.role })),
     ...(task.events ?? []).map<ThreadEntry>((entry) => ({ ...entry, kind: entry.kind === "agent" ? "operation" : "verify" })),
@@ -145,9 +168,14 @@ function IterationMessages({ task }: { task: IterationTask }) {
       const previous = groups[index - 1]?.[0];
       return <OperationLog key={`operations-${previous?.at ?? "start"}-${index}`} entries={group} />;
     }
-    return <article key={`${entry.at}-${index}`} className={entry.kind === "user" ? "" : "iter-agent"}>
+    const asked = entry.kind === "user" && entry.channel === "ask";
+    return <article key={`${entry.at}-${index}`} className={entry.kind === "user" ? "" : entry.kind === "helper" ? "iter-agent iter-helper" : "iter-agent"}>
       <strong>{threadLabels[entry.kind]}</strong><time dateTime={entry.at}>{new Date(entry.at).toLocaleString("zh-CN")}</time>
       <ChatAttachments files={entry.attachments} /><p>{entry.text}</p>
+      {asked && (entry.delivered ? <span className="iter-forward">主 Agent 已接收</span>
+        : entry.forwarded ? <span className="iter-forward">已转交主 Agent，下一轮开始时送达</span>
+        : onForward && entry.id && answered.has(entry.id) && forwardable(task.status) && <button type="button" className="iter-link" onClick={() => onForward(entry.id!)}><Forward size={13} />转交主 Agent</button>)}
+      {entry.kind === "helper" && entry.suggestion && onSuggest && <button type="button" className="iter-link" onClick={() => onSuggest(entry.suggestion!)}><Plus size={13} />据此新建任务</button>}
     </article>;
   });
 }
@@ -159,33 +187,42 @@ export function AppIterationView() {
   const [tab, setTab] = useState<(typeof tabs)[number]>("对话");
   const [creating, setCreating] = useState(false);
   const [settings, setSettings] = useState(false);
-  const [busy, setBusy] = useState(false);
+  // 按任务记录界面上正在等待结果的操作；"global" 表示设置和绑定仓库，"create" 表示新建。
+  const [busyKeys, setBusyKeys] = useState<string[]>([]);
   const [error, setError] = useState("");
   const [feedback, setFeedback] = useState("");
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [description, setDescription] = useState("");
   const [requirementFiles, setRequirementFiles] = useState<ChatAttachment[]>([]);
-  const [supplementing, setSupplementing] = useState(false);
   const [abandoning, setAbandoning] = useState(false);
   const [realData, setRealData] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
   const [answering, setAnswering] = useState<string>();
+  const [sending, setSending] = useState(false);
   const task = data?.tasks.find(({ id }) => id === selected) ?? data?.tasks[0];
   const repo = data?.repository;
-  const locked = Boolean(busy || data?.active || data?.updatePending);
+  const globalLocked = Boolean(busyKeys.includes("global") || data?.active || data?.updatePending);
+  const taskRunning = task ? data?.running?.[task.id] : undefined;
+  const taskWaiting = task ? data?.waiting?.[task.id] : undefined;
+  const locked = Boolean(globalLocked || taskRunning || (task && busyKeys.includes(task.id)));
+  const anyRunning = Object.keys(data?.running ?? {}).length > 0;
   const closed = Boolean(task && ended(task.status));
-  const canCreate = !data?.tasks.some((item) => !ended(item.status) || item.pendingSync > 0);
+  // 其他任务运行时也可以新建；只有绑定仓库、本地更新期间不行。
+  const canCreate = Boolean(repo) && !globalLocked && !busyKeys.includes("create");
   const activity = task?.events?.at(-1);
   const verified = task && [...task.verifications].reverse().find((record) => record.sha === task.sha);
   const trial = task?.trial?.sha === task?.sha ? task?.trial : null;
   const trialPassed = Boolean(trial?.passed);
   const trialFailed = Boolean(trial && !trial.passed);
   const mismatch = Boolean(repo?.head && (__APP_SOURCE__.commit !== repo.head || __APP_SOURCE__.dirty));
-  const canSupplement = data?.active === "draft" || data?.active === "implement";
+  const asking = Boolean(task && data?.asking?.includes(task.id));
+  const queued = task?.pendingFeedback?.length ?? 0;
+  const readyInstaller = task?.installer && data?.installerVersion && task.installer.version.localeCompare(data.installerVersion, undefined, { numeric: true }) > 0 ? task.installer : null;
   const feedbackInput = { text: feedback, attachmentIds: attachments.map(({ id }) => id) };
   const clearFeedback = () => { setFeedback(""); setAttachments([]); };
   const approvals = data?.approvals?.filter((card) => card.taskId === task?.id) ?? [];
-  const stream = data?.stream?.taskId === task?.id ? data?.stream?.text : undefined;
+  const stream = task ? data?.streams?.[task.id] : undefined;
+  const behind = Boolean(task?.mainChanged || task?.mergeConflict);
 
   useEffect(() => {
     let current = true;
@@ -200,23 +237,21 @@ export function AppIterationView() {
     return () => { current = false; window.clearInterval(timer); };
   }, [api]);
 
-  async function execute(operation: () => Promise<void>, onSuccess?: () => void) {
+  // 长操作（实现、验证）的调用会一直等到结束；按任务记录，切到别的任务时不受影响。
+  async function execute(key: string, operation: () => Promise<void>, onSuccess?: () => void) {
     setError("");
-    setBusy(true);
+    setBusyKeys((keys) => [...keys, key]);
     try { await operation(); onSuccess?.(); }
     catch (error) { setError(errorText(error)); }
     finally {
-      setBusy(false);
-      try {
-        const snapshot = await api.iterationSnapshot();
-        setData(snapshot);
-        if (creating && snapshot.tasks.some((item) => !["merged", "abandoned"].includes(item.status))) { setCreating(false); setSelected(""); }
-      } catch (error) { setError(errorText(error)); }
+      setBusyKeys((keys) => { const index = keys.indexOf(key); return index < 0 ? keys : [...keys.slice(0, index), ...keys.slice(index + 1)]; });
+      try { setData(await api.iterationSnapshot()); } catch (error) { setError(errorText(error)); }
     }
   }
 
   function action(name: IterationAction, extra: Record<string, unknown> = {}, onSuccess?: () => void) {
-    void execute(() => api.iterationAction(name, { id: task?.id, sha: task?.sha, ...extra }), onSuccess);
+    const key = name === "create" ? "create" : name === "settings" ? "global" : task?.id ?? "global";
+    void execute(key, () => api.iterationAction(name, { id: task?.id, sha: task?.sha, ...extra }), onSuccess);
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -225,15 +260,30 @@ export function AppIterationView() {
     action("create", { title: form.get("title"), description, criteria: form.get("criteria"), base: form.get("base"), attachmentIds: requirementFiles.map(({ id }) => id) }, () => { setCreating(false); setSelected(""); setTab("对话"); setDescription(""); setRequirementFiles([]); });
   }
 
-  async function supplement() {
-    if (supplementing) return;
-    setSupplementing(true);
+  // 对话框的消息先交给答疑 Agent：马上回答，有价值的要求再由它排队转交主 Agent。主 Agent 运行时也可以提问。
+  async function ask() {
+    if (sending || asking || !task) return;
+    setSending(true);
+    setError("");
     try {
-      await api.iterationAction("feedback", { id: task?.id, ...feedbackInput });
+      await api.iterationAction("ask", { id: task.id, ...feedbackInput });
       clearFeedback();
       setData(await api.iterationSnapshot());
     } catch (error) { setError(errorText(error)); }
-    finally { setSupplementing(false); }
+    finally { setSending(false); }
+  }
+
+  async function quick(name: "forward" | "stopAsk", input: Record<string, unknown> = {}) {
+    if (!task) return;
+    setError("");
+    try { await api.iterationAction(name, { id: task.id, ...input }); setData(await api.iterationSnapshot()); }
+    catch (error) { setError(errorText(error)); }
+  }
+
+  function suggestTask(text: string) {
+    setCreating(true);
+    setDescription(text);
+    setRequirementFiles([]);
   }
 
   async function decideApproval(approvalId: string, approve: boolean) {
@@ -258,41 +308,52 @@ export function AppIterationView() {
     </div>
     {(settings || (data && !repo)) && <div className="iter-settings">
       <div><strong>源码仓库</strong><p>{repo?.path || "选择 AutoResearch 的 Git 仓库。需要 GitHub 远程地址，以及已登录的 GitHub CLI（gh）。"}</p></div>
-      {repo?.updateMode && <p className="iter-muted">{repo.updateMode === "source" ? "已绑定当前运行的源码仓库。合并后可手动更新并重启。" : repo.updateMode === "other" ? "当前 App 不是从这个仓库启动的；合并不会改变运行中的版本。" : "当前不是从已构建的源码直接运行；合并不会更新此版本。安装版需要安装新构建。"}</p>}
-      <button type="button" className="iter-button" disabled={locked} onClick={() => void execute(() => api.chooseIterationRepository())}>选择源码仓库</button>
+      {repo?.updateMode && <p className="iter-muted">{repo.updateMode === "source" ? "已绑定当前运行的源码仓库。合并后可手动更新并重启。" : repo.updateMode === "other" ? "当前 App 不是从这个仓库启动的；合并不会改变运行中的版本。" : "当前不是从已构建的源码直接运行；合并不会更新此版本。安装版可构建并安装新版本。"}</p>}
+      <button type="button" className="iter-button" disabled={globalLocked || anyRunning} onClick={() => void execute("global", () => api.chooseIterationRepository())}>选择源码仓库</button>
       {settings && data && <form className="iter-row" onSubmit={(event) => {
         event.preventDefault();
         const form = new FormData(event.currentTarget);
-        action("settings", { limit: Number(form.get("limit")), runtime: form.get("runtime"), access: form.get("access") });
+        action("settings", { limit: Number(form.get("limit")), runtime: form.get("runtime"), access: form.get("access"), parallel: Number(form.get("parallel")) });
       }}>
         <label>验证失败上限 <input name="limit" type="number" min="1" max="20" defaultValue={data.retryLimit} /></label>
+        <label title="多个任务可以同时让 Agent 改代码；超过上限的任务排队。验证始终一次一个。">同时运行的 Agent <input name="parallel" type="number" min="1" max="4" defaultValue={data.parallel ?? 2} /></label>
         <label>迭代运行时 <select name="runtime" defaultValue={data.runtime}><option value="app-server">Codex App Server（原生审批）</option><option value="sdk">旧 SDK（无原生审批）</option></select></label>
         <label>Agent 权限 <select name="access" defaultValue={data.access ?? "full"}><option value="full">完全（无沙箱、可联网）</option><option value="restricted">受限（额外操作需审批）</option></select></label>
-        <button className="iter-button" disabled={locked}>保存</button>
+        <button className="iter-button" disabled={globalLocked}>保存</button>
       </form>}
     </div>}
     {(error || repo?.error || data?.updateError) && <div className="iter-alert" role="alert">{error || repo?.error || data?.updateError}</div>}
     {data?.updatePending && <p className="iter-muted">正在重新安装依赖并构建。更新完成后会重启 AutoResearch。</p>}
     <div className="iter-layout">
       <aside className="iter-rail" aria-label="迭代任务列表">
-        <div className="iter-row iter-rail-heading"><strong>任务</strong><button type="button" className="iter-button" disabled={!repo || locked || !canCreate} onClick={() => setCreating(true)}><Plus size={15} />新建</button></div>
-        {data?.tasks.map((item) => <button className={`iter-task ${task?.id === item.id && !creating ? "is-selected" : ""}`} key={item.id} type="button" onClick={() => { setSelected(item.id); setCreating(false); setTab("对话"); if (task?.id !== item.id) clearFeedback(); setAbandoning(false); }}><strong>{item.title}</strong><small>{item.number ? `#${item.number} · ` : ""}{states[item.status]}</small></button>)}
+        <div className="iter-row iter-rail-heading"><strong>任务</strong><button type="button" className="iter-button" disabled={!canCreate} onClick={() => setCreating(true)}><Plus size={15} />新建</button></div>
+        {data?.tasks.map((item) => {
+          const run = data.running?.[item.id];
+          const wait = data.waiting?.[item.id];
+          return <button className={`iter-task ${task?.id === item.id && !creating ? "is-selected" : ""}`} key={item.id} type="button" onClick={() => { setSelected(item.id); setCreating(false); setTab("对话"); if (task?.id !== item.id) clearFeedback(); setAbandoning(false); }}>
+            <strong>{item.title}</strong>
+            <small>{item.number ? `#${item.number} · ` : ""}{states[item.status]}{(item.mainChanged || item.mergeConflict) && !ended(item.status) && <span className="iter-task-flag">{item.mergeConflict ? "主线冲突" : "主线有更新"}</span>}{data.approvals?.some((card) => card.taskId === item.id) && <span className="iter-task-flag">等你批准</span>}</small>
+            {run && <small className="iter-task-run"><LoaderCircle size={11} className="spin" />{wait === "agent" ? "排队等 Agent" : wait === "verify" ? "排队等验证" : "运行中"}</small>}
+          </button>;
+        })}
         {!data?.tasks.length && <p className="iter-muted">{data ? "暂无迭代任务" : "正在读取任务…"}</p>}
       </aside>
       <div className="iter-workspace">
         {creating ? <form className="iter-create" onSubmit={submit}>
           <h2>新建迭代任务</h2>
           <label>标题<input name="title" required maxLength={180} /></label>
-          <ChatComposer label="需求描述" placeholder="描述你的需求，可附上截图、文档或其他文件" value={description} onChange={setDescription} files={requirementFiles} setFiles={setRequirementFiles} maxLength={6000} busy={locked} />
+          <ChatComposer label="需求描述" placeholder="描述你的需求，可附上截图、文档或其他文件" value={description} onChange={setDescription} files={requirementFiles} setFiles={setRequirementFiles} maxLength={6000} busy={!canCreate} />
           <label>验收条件<textarea name="criteria" rows={3} placeholder="每行填写一条可验证的条件" maxLength={6000} /></label>
           <label>基线提交<select name="base" required defaultValue={repo?.dirty ? "" : "remote"}>{repo?.dirty && <option value="" disabled>仓库有未提交改动，请明确选择</option>}<option value="remote">远程主线最新提交 · {repo?.main}</option>{repo?.commits?.map(({ sha, title }) => <option key={sha} value={sha}>{short(sha)} · {title}</option>)}</select></label>
-          <div className="iter-row"><button className="iter-button iter-primary" disabled={locked || (!description.trim() && !requirementFiles.length)}>创建任务与 Issue</button><button className="iter-button" type="button" onClick={() => setCreating(false)}>取消</button></div>
+          <div className="iter-row"><button className="iter-button iter-primary" disabled={!canCreate || (!description.trim() && !requirementFiles.length)}>创建任务与 Issue</button><button className="iter-button" type="button" onClick={() => setCreating(false)}>取消</button></div>
         </form> : task ? <>
           <div className="iter-task-head">
             <div className="iter-row"><span className="iter-state" data-status={task.status}>{states[task.status]}</span><h2>{task.title}</h2></div>
             <div className="iter-row iter-meta">{task.branch && <span><GitBranch size={13} />{task.branch}</span>}<code title={task.sha ?? undefined}>{short(task.sha)}</code>{task.issueUrl && <a href={task.issueUrl} target="_blank" rel="noreferrer">Issue #{task.number}<ArrowUpRight size={12} /></a>}{task.prUrl && <a href={task.prUrl} target="_blank" rel="noreferrer">Pull Request<ArrowUpRight size={12} /></a>}</div>
             {task.error && task.error !== error && <p className="iter-alert" role="alert">{task.error}</p>}
             {task.pendingSync > 0 && <p className="iter-meta">待同步 GitHub 记录 {task.pendingSync} 项。</p>}
+            {!closed && task.mergeConflict && <p className="iter-notice">把新主线合进这个任务时有冲突（{task.mergeConflict.files.join("、")}）。{taskRunning ? "Agent 正在解决。" : "点「让 Agent 实现」或「要求再改」，Agent 会先解决冲突再继续，之后重新验证。"}</p>}
+            {!closed && !task.mergeConflict && task.mainChanged && <p className="iter-notice">主线已合入{task.mainChanged.number ? ` #${task.mainChanged.number}「${task.mainChanged.title}」` : "新的改动"}{task.mainChanged.conflict ? "，合并时会冲突" : ""}。下一轮开始前会把新主线合进来，{task.status === "review" ? "可以直接点「要求再改」，不用填意见；" : ""}合入后会重新验证。</p>}
           </div>
           {approvals.map((card) => <section className="iter-approval" key={card.id} aria-label="Agent 操作审批">
             <strong>{card.title}</strong><pre>{card.detail}</pre>
@@ -303,8 +364,9 @@ export function AppIterationView() {
           {tab === "验证" && <Verification key={task.id} task={task} />}
           {tab === "对话" && <div className="iter-pane iter-thread">
             <article><strong>需求</strong><ChatAttachments files={task.attachments} /><p>{task.description}</p>{task.criteria && <><strong>验收条件</strong><p>{task.criteria}</p></>}{task.freeze && <p className="iter-meta">验收已冻结 <code title={task.freeze.hash}>{short(task.freeze.hash)}</code></p>}</article>
-            <IterationMessages key={task.id} task={task} />
+            <IterationMessages key={task.id} task={task} onForward={(messageId) => void quick("forward", { messageId })} onSuggest={canCreate ? suggestTask : undefined} />
             {stream && <article className="iter-agent"><strong>Agent · 正在输出</strong><p>{stream}</p></article>}
+            {asking && <article className="iter-agent iter-helper" aria-live="polite"><strong>答疑 Agent</strong><p><LoaderCircle size={14} className="spin" /> 正在查看代码并回答…</p><button type="button" className="iter-link" onClick={() => void quick("stopAsk")}>停止回答</button></article>}
           </div>}
           {tab === "预览" && <div className="iter-pane iter-preview">
             <h3>候选预览 · <code title={task.sha ?? undefined}>{short(task.sha)}</code></h3>
@@ -316,21 +378,26 @@ export function AppIterationView() {
             {["review", "approved"].includes(task.status) && <Trial task={task} disabled={locked || task.status !== "review" || verified?.result !== "success"} onSubmit={(results, note) => action("trial", { results, note })} />}
           </div>}
           <footer className="iter-footer">
-            {!closed && !abandoning && (canSupplement || ["draft", "spec", "implementing", "review"].includes(task.status)) && <ChatComposer key={task.id} label="发给 Agent 的意见" placeholder="补充要求、粘贴截图，或添加参考文件" value={feedback} onChange={setFeedback} files={attachments} setFiles={setAttachments} maxLength={6000}
-              busy={supplementing || (locked && !canSupplement)} status="发给下一轮 Agent" onSubmit={() => void supplement()} />}
+            {!closed && queued > 0 && <p className="iter-meta iter-queued"><Forward size={13} />{queued} 条要求等待主 Agent 处理{taskRunning ? "，本轮结束后送达" : task.status === "review" ? "，点「要求再改」开始下一轮" : "，下一轮开始时送达"}</p>}
+            {!abandoning && <ChatComposer key={task.id} label="发给 Agent 的意见" placeholder={closed ? "问问这次改了什么、为什么这样改" : "提问、提出要求，或粘贴截图。答疑 Agent 会马上回答，有价值的要求转交主 Agent"} value={feedback} onChange={setFeedback} files={attachments} setFiles={setAttachments} maxLength={6000}
+              busy={sending || asking} status={asking ? "答疑 Agent 正在回答" : forwardable(task.status) ? "答疑 Agent 回答 · 要求转交主 Agent" : "答疑 Agent 回答"} onSubmit={() => void ask()} />}
             {abandoning && <textarea aria-label="放弃理由" rows={2} value={feedback} onChange={(event) => setFeedback(event.target.value)} placeholder="填写放弃理由，将同步到 GitHub" />}
             <div className="iter-row iter-actions">
               <button className="iter-button" type="button" disabled={locked} onClick={() => action("sync")}><RefreshCw size={14} />同步 GitHub</button>
-              {locked && <span className="iter-meta"><LoaderCircle size={15} className="spin" />{task.status === "verifying" && activity?.kind === "verify" ? activity.text : "正在执行"}</span>}
-              {data?.active && !["update", "restore"].includes(data.active) && <button className="iter-button" type="button" onClick={() => void api.iterationAction("stop").catch((error) => setError(errorText(error)))}>停止本轮</button>}
+              {locked && <span className="iter-meta" role="status"><LoaderCircle size={15} className="spin" />{data?.installerProgress || (taskWaiting === "agent" ? `排队：已有 ${data?.parallel ?? 2} 个任务的 Agent 在运行` : taskWaiting === "verify" ? "排队：等待其他任务的验证结束" : task.status === "verifying" && activity?.kind === "verify" ? activity.text : globalLocked && !taskRunning ? "正在进行全局操作" : "正在执行")}</span>}
+              {taskRunning && <button className="iter-button" type="button" onClick={() => void api.iterationAction("stop", { id: task.id }).catch((error) => setError(errorText(error)))}>{taskWaiting ? "取消排队" : "停止本轮"}</button>}
               {task.mergedSha && ["merged", "anomaly"].includes(task.status) && <button className="iter-button" type="button" disabled={locked || !canCreate} onClick={() => { if (window.confirm("创建一个新的回退任务？它仍需通过验证并获得批准。")) action("revert", {}, () => { setSelected(""); setTab("对话"); }); }}>回退这次合并</button>}
-              {task.status === "merged" && task.mergedSha && repo?.updateMode === "source" && repo.head !== task.mergedSha && <button className="iter-button iter-primary" type="button" disabled={locked || repo.dirty || Boolean(data?.preview)} onClick={() => { if (window.confirm("快进到此次合并并构建，完成后将重启 AutoResearch。继续？")) action("update"); }}>更新并重启</button>}
-              {repo?.updateMode === "source" && data?.localUpdate?.path === repo.path && repo.head === data.localUpdate.target && <button className="iter-button" type="button" disabled={locked || repo.dirty || Boolean(data?.preview)} onClick={() => { if (window.confirm("仅恢复本地源码与旧构建，不撤销 GitHub 上的合并。继续？")) action("restore"); }}>恢复上次本地构建</button>}
+              {task.status === "merged" && task.mergedSha && repo?.updateMode === "source" && repo.head !== task.mergedSha && <button className="iter-button iter-primary" type="button" title={anyRunning ? "其他任务的操作结束后才能更新" : undefined} disabled={locked || anyRunning || repo.dirty || Boolean(data?.preview)} onClick={() => { if (window.confirm("快进到此次合并并构建，完成后将重启 AutoResearch。继续？")) action("update"); }}>更新并重启</button>}
+              {repo?.updateMode === "source" && data?.localUpdate?.path === repo.path && repo.head === data.localUpdate.target && <button className="iter-button" type="button" disabled={locked || anyRunning || repo.dirty || Boolean(data?.preview)} onClick={() => { if (window.confirm("仅恢复本地源码与旧构建，不撤销 GitHub 上的合并。继续？")) action("restore"); }}>恢复上次本地构建</button>}
+              {task.status === "merged" && task.mergedSha && data?.installerVersion && repo && !repo.error && <>
+                {readyInstaller && <button className="iter-button iter-primary" type="button" disabled={locked || anyRunning || Boolean(data.preview)} onClick={() => action("openInstaller")}>安装 {readyInstaller.version}</button>}
+                <button className={`iter-button${readyInstaller ? "" : " iter-primary"}`} type="button" disabled={locked || anyRunning || Boolean(data.preview)} onClick={() => action("packageUpdate")}>{readyInstaller ? "重新构建安装包" : "构建新版安装包"}</button>
+              </>}
               {!locked && !closed && (abandoning ? <><button className="iter-button" type="button" onClick={() => setAbandoning(false)}>取消</button><button className="iter-button" type="button" disabled={!feedback.trim()} onClick={() => action("abandon", { text: feedback }, () => { setFeedback(""); setAbandoning(false); })}>确认放弃</button></> : <>
                 <button className="iter-link" type="button" onClick={() => { setAbandoning(true); clearFeedback(); }}>放弃</button>
-                {(task.status === "draft" || task.status === "spec") && <button className="iter-button" type="button" disabled={supplementing} onClick={() => action("draft", feedbackInput, () => { clearFeedback(); setTab("改动"); })}>{task.status === "draft" ? "起草验收测试" : "修改验收测试"}</button>}
+                {(task.status === "draft" || task.status === "spec") && <button className="iter-button" type="button" disabled={sending} onClick={() => action("draft", feedbackInput, () => { clearFeedback(); setTab("改动"); })}>{task.status === "draft" ? "起草验收测试" : "修改验收测试"}</button>}
                 {task.status === "spec" && <button className="iter-button iter-primary" type="button" disabled={!task.prUrl || tab !== "改动"} onClick={() => action("confirm")}>确认并冻结验收</button>}
-                {(task.status === "implementing" || task.status === "review") && <button className="iter-button" type="button" disabled={supplementing || (task.status === "review" && !feedback.trim() && !attachments.length && !task.pendingFeedback?.length && !trialFailed)} onClick={() => action("implement", feedbackInput, clearFeedback)}>{task.status === "review" ? "要求再改" : "让 Agent 实现"}</button>}
+                {(task.status === "implementing" || task.status === "review") && <button className="iter-button" type="button" disabled={sending || (task.status === "review" && !feedback.trim() && !attachments.length && !task.pendingFeedback?.length && !trialFailed && !behind)} onClick={() => action("implement", feedbackInput, clearFeedback)}>{task.status === "review" ? "要求再改" : "让 Agent 实现"}</button>}
                 {task.status === "review" && verified?.result === "success" && !trialPassed && <button className="iter-link" type="button" onClick={() => setTab("预览")}>自动验证已通过，去预览中试用后再批准</button>}
                 {task.status === "review" && <><button className="iter-button" type="button" onClick={() => { setTab("验证"); action("validate"); }}>重新验证</button><button className="iter-button iter-primary" type="button" title={trialPassed ? undefined : "需要当前提交的人工试用全部通过"} disabled={verified?.result !== "success" || !task.freeze || !trialPassed} onClick={() => action("approve")}>批准此提交</button></>}
                 {task.status === "approved" && <button className="iter-button iter-primary" type="button" onClick={() => { setTab("验证"); action("merge"); }}>更新主线并合并</button>}

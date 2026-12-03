@@ -47,6 +47,7 @@ export function ExperimentSidebar({ summaries, ideas, selection, onSelect, onNew
       <strong title={item.title}>{item.title}</strong>
       <span className="exp-side-meta">
         <span className="exp-side-id">{item.id}</span>
+        {item.stage && <span className="exp-side-stage">{item.stage.id ? `${item.stage.index}/7 ${item.stage.title}${item.stage.status === "review" ? " · 等你确认" : ""}` : "复现完成"}</span>}
         {verdict ? <span className={`exp-pill exp-pill--${verdict.tone}`}>{verdict.label}</span> : status.tone !== "gray" && <span className={`exp-pill exp-pill--${status.tone}`}>{status.label}</span>}
       </span>
     </button>;

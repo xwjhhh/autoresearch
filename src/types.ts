@@ -355,11 +355,56 @@ export interface Experiment {
   createdAt: string;
   updatedAt: string;
   conversations: ExperimentConversation[];
+  /** 分阶段的论文复现；旧实验和设计实验没有 */
+  stages?: ReproStages;
+}
+
+export type ReproStageId = "target" | "code" | "environment" | "data" | "official" | "train" | "report";
+export type ReproStageStatus = "pending" | "active" | "review" | "done" | "skipped";
+export type ReproStageAction = "confirm" | "revise" | "reopen" | "skip" | "start" | "note";
+
+export interface ReproStageState {
+  id: ReproStageId;
+  status: ReproStageStatus;
+  conversationId: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  /** 需要检查命令的阶段：检查任务和结果 */
+  check: { jobId: string; command: string; status: "running" | "passed" | "failed" } | null;
+  /** 训练阶段：研究者确认训练计划的时间 */
+  planApprovedAt: string | null;
+  reason: string;
+  checks: Array<{ label: string; ok: boolean }>;
+}
+
+export interface ReproStages {
+  version: number;
+  items: ReproStageState[];
+}
+
+export interface ReproTarget { id: string; name: string; metric: string; paper: number; paperText: string; where: string; config: string; tolerance: number | null; at: string }
+export interface ReproResult { id: string; target: string; value: number; valueText: string; file: string; key: string; job: string; seeds: number | null; std: number | null; note: string; stage: ReproStageId | null; at: string; verified: boolean; problems: string[] }
+export interface ReproDeviation { id: string; what: string; why: string; impact: string; target: string | null; stage: ReproStageId | null; at: string }
+
+/** 结构化复现记录：平台保存，REPRO.md 从它生成 */
+export interface ReproRecord {
+  version: number;
+  tier: { value: "run" | "retrain" | "reimplement"; reason: string; at: string } | null;
+  code: { repo: string; version: string; note: string; at: string } | null;
+  targets: ReproTarget[];
+  mappings: Array<{ target: string; script: string; config: string; metricCode: string; note: string; at: string }>;
+  results: ReproResult[];
+  deviations: ReproDeviation[];
+  stages: Partial<Record<ReproStageId, { summary?: string; at?: string; skipReason?: string; notes?: Array<{ text: string; at: string }> }>>;
+  plan: { summary: string; at: string } | null;
+  conclusion: { text: string; at: string } | null;
 }
 
 export interface ExperimentConversation {
   id: string;
   title: string;
+  /** 分阶段复现：这个会话负责的阶段 */
+  stageId?: ReproStageId;
   threadId: string | null;
   agent: "idle" | "working" | "waiting";
   activity: string;
@@ -459,6 +504,8 @@ export interface ExperimentSummary {
   runningJobs: number;
   updatedAt: string;
   conversations?: ExperimentConversation[];
+  /** 分阶段复现的当前阶段 */
+  stage?: { id: ReproStageId | null; index: number; title: string; status: ReproStageStatus };
   conversationCount?: number;
   activeConversations?: number;
 }
@@ -469,6 +516,8 @@ export interface ExperimentSnapshot {
   jobs: ExperimentJob[];
   /** 工作目录里 REPRO.md 的内容 */
   record: string;
+  /** 分阶段复现的结构化记录 */
+  repro?: ReproRecord | null;
   live?: ExperimentLiveCommand | null;
   liveConversationId?: string | null;
 }
@@ -481,6 +530,7 @@ export interface ExperimentUpdate {
   events?: ExperimentEvent[];
   jobs?: ExperimentJob[];
   record?: string;
+  repro?: ReproRecord | null;
   live?: ExperimentLiveCommand | null;
   liveConversationId?: string | null;
 }
@@ -598,7 +648,7 @@ export interface DesktopBridge {
   listExperiments(projectId: string): Promise<ExperimentSummary[]>;
   getExperiment(projectId: string, experimentId: string): Promise<ExperimentSnapshot>;
   createExperiment(projectId: string, input:
-    | { kind?: "reproduction"; paperId: string; goal: string; code?: string; title?: string; settings?: Partial<ExperimentSettings> }
+    | { kind?: "reproduction"; paperId: string; goal: string; code?: string; title?: string; mode?: "staged" | "free"; settings?: Partial<ExperimentSettings> }
     | { kind: "designed"; ideaId: string; baselineId?: string | null; paperIds?: string[]; goal?: string; title?: string; settings?: Partial<ExperimentSettings> }): Promise<ExperimentSnapshot>;
   createExperimentConversation(projectId: string, experimentId: string, title?: string): Promise<ExperimentConversation>;
   renameExperimentConversation(projectId: string, experimentId: string, conversationId: string, title: string): Promise<ExperimentConversation>;
@@ -617,6 +667,7 @@ export interface DesktopBridge {
   runExperimentCommand(projectId: string, experimentId: string, input: { command: string; cwd?: string; notify?: boolean; conversationId?: string }): Promise<ExperimentJob>;
   openExperimentTerminal(projectId: string, experimentId: string, path?: string): Promise<boolean>;
   saveExperimentRecord(projectId: string, experimentId: string, text: string): Promise<string>;
+  experimentStageAction(projectId: string, experimentId: string, stageId: ReproStageId, action: ReproStageAction, text?: string): Promise<Experiment>;
   listExperimentFiles(projectId: string, experimentId: string): Promise<ExperimentFileNode[]>;
   readExperimentDiff(projectId: string, experimentId: string): Promise<ExperimentDiff>;
   openExperimentPath(projectId: string, experimentId: string, path?: string): Promise<boolean>;

@@ -2,9 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { IterationGitHub, gitHubEnvironment, githubRepository, runCommand } from "./iteration-github.mjs";
-import { acceptanceFiles, launchCandidate, stopProcess, validateCandidate, withIterationEnvironment } from "./iteration-runtime.mjs";
+import { acceptanceFiles, collectValidationScreenshots, launchCandidate, stopProcess, validateCandidate, withIterationEnvironment } from "./iteration-runtime.mjs";
 import { applyLocalUpdate, prepareUpdateHelper, restoreLocalUpdate, startUpdateHelper } from "./iteration-update.mjs";
+import { buildIterationInstaller, compareInstallerVersions, verifyArchivedInstaller } from "./iteration-installer.mjs";
 import { attachmentMetadata, localAttachmentPrompt } from "./chat-attachments.mjs";
+import { acceptsForward, assistantPrompt, mainThread, parseAssistantReply } from "./iteration-assistant.mjs";
 
 const terminal = new Set(["merged", "abandoned", "anomaly"]);
 const labelFor = { draft: "iter:draft", spec: "iter:spec", implementing: "iter:implementing", verifying: "iter:implementing", review: "iter:review", approved: "iter:approved", merging: "iter:approved", abandoned: "iter:abandoned", anomaly: "iter:anomaly" };
@@ -17,15 +19,55 @@ const within = (parent, child) => {
   return path !== ".." && !path.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) && !isAbsolute(path);
 };
 
+// 只有这些操作需要所有任务都停下：它们会改绑定仓库或重启应用。
+const exclusiveActions = new Set(["bind", "update", "restore", "packageUpdate", "openInstaller"]);
+export const parallelLimit = { min: 1, max: 4, fallback: 2 };
+
+/** 先来先得的信号量：同时运行的 Agent 数量和验证都用它排队，等待中可以被停止。 */
+export class Gate {
+  constructor(limit) { this.limit = limit; this.active = 0; this.waiting = []; }
+  async acquire(signal, onWait) {
+    if (signal?.aborted) throw new Error("操作已停止。");
+    if (this.active < this.limit() && !this.waiting.length) this.active += 1;
+    else {
+      await onWait?.();
+      await new Promise((resolve, reject) => {
+        const entry = { resolve: () => { signal?.removeEventListener("abort", abort); resolve(); } };
+        const abort = () => {
+          const index = this.waiting.indexOf(entry);
+          if (index >= 0) this.waiting.splice(index, 1);
+          reject(new Error("操作已停止。"));
+        };
+        signal?.addEventListener("abort", abort, { once: true });
+        this.waiting.push(entry);
+        this.pump();
+      });
+    }
+    let released = false;
+    return () => { if (released) return; released = true; this.active -= 1; this.pump(); };
+  }
+  pump() {
+    while (this.waiting.length && this.active < this.limit()) {
+      this.active += 1;
+      this.waiting.shift().resolve();
+    }
+  }
+}
+
 export class AppIterations {
-  constructor({ profile, agent, getDataRoot, appRoot, restart, resolveAttachments = async () => [], run = runCommand, verify = validateCandidate, launch = launchCandidate, github = (repository) => new IterationGitHub(repository, run) }) {
+  constructor({ profile, agent, assistant = null, getDataRoot, appRoot, restart, installer, buildInstaller = buildIterationInstaller, resolveAttachments = async () => [], run = runCommand, verify = validateCandidate, launch = launchCandidate, github = (repository) => new IterationGitHub(repository, run) }) {
     this.profile = profile;
     this.root = join(profile, "iterations");
     this.agent = agent;
+    this.assistant = assistant;
+    this.asking = new Map();
     this.resolveAttachments = resolveAttachments;
     this.getDataRoot = getDataRoot;
     this.appRoot = appRoot;
     this.restart = restart;
+    this.installer = installer;
+    this.buildInstaller = buildInstaller;
+    this.installerProgress = null;
     this.run = run;
     this.verify = verify;
     this.launch = launch;
@@ -33,11 +75,29 @@ export class AppIterations {
     this.state = { binding: null, tasks: [], retryLimit: 5 };
     this.writes = Promise.resolve();
     this.ready = this.load();
-    this.active = null;
+    // 每个任务同一时间只有一个操作；不同任务可以并行。
+    this.running = new Map();
+    // 绑定仓库、本地更新和恢复：独占，运行时其他任务不能开始新操作。
+    this.global = null;
     this.preview = null;
     this.approvals = new Map();
-    this.stream = null;
+    this.streams = new Map();
+    this.agentGate = new Gate(() => this.parallel());
+    this.verifyGate = new Gate(() => 1);
+    this.repoQueue = Promise.resolve();
   }
+
+  parallel() { return this.state.parallel ?? parallelLimit.fallback; }
+
+  /** 源码仓库共享的 ref 和 worktree 元数据：fetch、建删 worktree 和分支在这里排队，避免两个任务同时抢锁。 */
+  serialRepo(operation) {
+    const run = this.repoQueue.then(operation);
+    this.repoQueue = run.catch(() => {});
+    return run;
+  }
+
+  operation(task) { return this.running.get(task.id) ?? null; }
+  signal(task) { return this.operation(task)?.controller.signal ?? new AbortController().signal; }
 
   async load() {
     try { this.state = JSON.parse(await readFile(join(this.root, "state.json"), "utf8")); }
@@ -49,6 +109,7 @@ export class AppIterations {
       task.error = "上次操作已中断，可以检查远程状态并继续。";
       const record = task.verifications.at(-1);
       if (record?.result === "pending") {
+        record.queued = false;
         record.result = "interrupted";
         record.finishedAt = now();
         this.queue(task, "status", { sha: record.sha, state: "error", description: "本地验证已中断" });
@@ -99,7 +160,7 @@ export class AppIterations {
 
   async snapshot() {
     await this.ready;
-    if (!this.active) await this.collectUpdate();
+    if (!this.global) await this.collectUpdate();
     const { binding } = this.state;
     let repository = null;
     if (binding) {
@@ -112,32 +173,46 @@ export class AppIterations {
         repository = { ...binding, head, dirty: Boolean(changes), mainHead, updateMode: await this.localUpdateMode(binding), commits: commits.split("\n").filter(Boolean).map((line) => ({ sha: line.slice(0, 40), title: line.slice(41) })) };
       } catch (error) { repository = { ...binding, error: error.message }; }
     }
-    return { repository, localUpdate: this.state.localUpdate, updatePending: Boolean(this.state.updatePending), updateError: this.state.updateError, retryLimit: this.state.retryLimit, runtime: this.state.runtime ?? "app-server", access: this.state.access ?? "full", approvals: [...this.approvals.values()].map(({ card }) => card), stream: this.stream, tasks: this.state.tasks.map(({ outbox, ...task }) => ({ ...task, pendingSync: outbox.length, trialItems: this.trialItems(task) })), active: this.active?.name ?? null, preview: this.preview ? { id: this.preview.id, sha: this.preview.sha } : null };
+    return { repository, localUpdate: this.state.localUpdate, updatePending: Boolean(this.state.updatePending), installerVersion: this.installer?.version, installerProgress: this.installerProgress, updateError: this.state.updateError, retryLimit: this.state.retryLimit, runtime: this.state.runtime ?? "app-server", access: this.state.access ?? "full", approvals: [...this.approvals.values()].map(({ card }) => card), streams: Object.fromEntries(this.streams), parallel: this.parallel(), tasks: this.state.tasks.map(({ outbox, ...task }) => ({ ...task, pendingSync: outbox.length, trialItems: this.trialItems(task) })), active: this.global?.name ?? null, running: Object.fromEntries([...this.running].map(([id, op]) => [id, op.name])), waiting: Object.fromEntries([...this.running].filter(([, op]) => op.waiting).map(([id, op]) => [id, op.waiting])), asking: [...this.asking.keys()], preview: this.preview ? { id: this.preview.id, sha: this.preview.sha } : null };
   }
 
   async perform(action, input = {}) {
     await this.ready;
-    if (action === "stop") { if (!["update", "restore"].includes(this.active?.name)) this.active?.controller.abort(); return; }
+    if (action === "stop") {
+      // 不带任务时停止所有任务的当前操作；本地更新和恢复不能中途停止。
+      for (const [id, op] of this.running) if (!input.id || id === input.id) op.controller.abort();
+      return;
+    }
     if (action === "stopPreview") { await this.stopPreview(); return; }
     if (action === "feedback") return this.addFeedback(input.id, input.text, input.attachmentIds);
+    if (action === "ask") return this.ask(input.id, input.text, input.attachmentIds);
+    if (action === "forward") return this.forward(input.id, input.messageId);
+    if (action === "stopAsk") { this.asking.get(input.id)?.controller.abort(); return; }
     if (action === "decideAgentApproval") return this.decideAgentApproval(input);
+    const controller = new AbortController();
+    const op = { name: action, controller, waiting: null };
     const handlers = {
       bind: () => this.bind(input.path), settings: () => this.updateSettings(input),
-      create: () => this.create(input), sync: () => this.refresh(task), draft: () => this.draft(task, input.text, input.attachmentIds),
+      create: () => this.create(input, undefined, op), sync: () => this.refresh(task), draft: () => this.draft(task, input.text, input.attachmentIds),
       confirm: () => this.confirm(task, input.sha), implement: () => this.implement(task, input.text, input.attachmentIds),
       validate: () => this.validateOnly(task), approve: () => this.approve(task, input.sha),
       merge: () => this.merge(task), abandon: () => this.abandon(task, input.text), preview: () => this.startPreview(task, input),
       trial: () => this.recordTrial(task, input),
-      revert: () => this.revert(task), update: () => this.update(task), restore: () => this.restore(),
+      revert: () => this.revert(task, op), update: () => this.update(task), restore: () => this.restore(),
+      packageUpdate: () => this.packageUpdate(task), openInstaller: () => this.openInstaller(task),
     };
     if (!Object.hasOwn(handlers, action)) throw new Error("未知的迭代操作。");
-    if (this.active || this.state.updatePending) throw new Error("已有迭代操作或本地更新正在运行。");
-    if (this.preview && ["draft", "implement", "validate", "merge", "update", "restore"].includes(action)) throw new Error("请先停止候选预览。");
-    const globalAction = ["bind", "settings", "create", "restore"].includes(action);
-    const task = !globalAction && input.id ? this.task(input.id) : null;
-    if (!task && !globalAction) throw new Error("请先选择一个迭代任务。");
-    const controller = new AbortController();
-    this.active = { name: action, controller };
+    if (this.global || this.state.updatePending) throw new Error("本地更新或仓库绑定正在进行，请稍后。");
+    const exclusive = exclusiveActions.has(action);
+    if (exclusive && this.running.size) throw new Error("请等所有任务的当前操作结束后再进行。");
+    if (exclusive && this.preview && action !== "bind") throw new Error("请先停止候选预览。");
+    const taskless = ["bind", "settings", "create", "restore"].includes(action);
+    const task = !taskless && input.id ? this.task(input.id) : null;
+    if (!task && !taskless) throw new Error("请先选择一个迭代任务。");
+    if (task && this.running.has(task.id)) throw new Error("这个任务已有操作正在运行，请等它结束或先停止。");
+    if (task && this.preview?.id === task.id && ["draft", "implement", "validate", "merge", "update"].includes(action)) throw new Error("请先停止候选预览。");
+    if (exclusive || action === "settings") this.global = op;
+    else if (task) this.running.set(task.id, op);
     const job = Promise.resolve().then(async () => {
       if (task) task.error = null;
       try { await handlers[action](); }
@@ -146,29 +221,39 @@ export class AppIterations {
         throw error;
       } finally { await this.save(); }
     });
-    this.active.promise = job;
-    try { await job; } finally { this.active = null; }
+    op.promise = job;
+    try { await job; } finally {
+      if (this.global === op) this.global = null;
+      for (const [id, entry] of this.running) if (entry === op) this.running.delete(id);
+    }
   }
 
   async shutdown() {
-    this.active?.controller.abort();
-    await this.active?.promise.catch(() => {});
+    for (const entry of this.asking.values()) entry.controller.abort();
+    await Promise.all([...this.asking.values()].map((entry) => entry.promise.catch(() => {})));
+    const operations = [...new Set([...this.running.values(), ...(this.global ? [this.global] : [])])];
+    for (const op of operations) op.controller.abort();
+    await Promise.all(operations.map((op) => op.promise?.catch(() => {})));
     await this.stopPreview();
   }
 
+  /** 定时检查所有有 PR 的进行中任务：远程或冻结文件有变化时同步。一个任务出错不影响其他任务。 */
   async checkDrift() {
     await this.ready;
-    if (this.active || this.preview) return;
-    const task = this.state.tasks.find((item) => item.pr && !terminal.has(item.status));
-    if (!task) return;
-    const prior = task.sha;
-    const cwd = this.workspace(task);
-    const remote = await this.hub(task).api("/pulls/" + task.pr);
-    const [local, changes] = remote.state === "open" && !remote.merged ? await Promise.all([
-      this.head(task), task.freeze && this.git(cwd, "status", "--porcelain", "--", ...this.frozenPaths(task)),
-    ]) : [null, null];
-    if (this.active || this.preview || task.sha !== prior || terminal.has(task.status)) return;
-    if (changes || local !== prior || remote.head?.sha !== prior || remote.state !== "open" || remote.merged) await this.perform("sync", { id: task.id });
+    const idle = (task) => !this.global && !this.state.updatePending && !this.running.has(task.id) && this.preview?.id !== task.id;
+    for (const task of this.state.tasks.filter((item) => item.pr && !terminal.has(item.status))) {
+      if (!idle(task)) continue;
+      try {
+        const prior = task.sha;
+        const cwd = this.workspace(task);
+        const remote = await this.hub(task).api("/pulls/" + task.pr);
+        const [local, changes] = remote.state === "open" && !remote.merged ? await Promise.all([
+          this.head(task), task.freeze && this.git(cwd, "status", "--porcelain", "--", ...this.frozenPaths(task)),
+        ]) : [null, null];
+        if (!idle(task) || task.sha !== prior || terminal.has(task.status)) continue;
+        if (changes || local !== prior || remote.head?.sha !== prior || remote.state !== "open" || remote.merged) await this.perform("sync", { id: task.id });
+      } catch { /* 下次定时检查再试 */ }
+    }
   }
 
   async bind(path) {
@@ -191,8 +276,11 @@ export class AppIterations {
     throw new Error("仓库未配置 github.com 远程地址。");
   }
 
-  updateSettings({ limit = this.state.retryLimit, runtime = this.state.runtime ?? "app-server", access = this.state.access ?? "full" }) {
+  updateSettings({ limit = this.state.retryLimit, runtime = this.state.runtime ?? "app-server", access = this.state.access ?? "full", parallel = this.parallel() }) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 20 || !["app-server", "sdk"].includes(runtime) || !["full", "restricted"].includes(access)) throw new Error("验证失败上限须为 1 到 20 次，并选择有效的运行时和 Agent 权限。");
+    if (!Number.isInteger(parallel) || parallel < parallelLimit.min || parallel > parallelLimit.max) throw new Error(`同时运行的 Agent 数须为 ${parallelLimit.min} 到 ${parallelLimit.max}。`);
+    this.state.parallel = parallel;
+    this.agentGate.pump();
     this.state.retryLimit = limit;
     this.state.runtime = runtime;
     this.state.access = access;
@@ -204,14 +292,15 @@ export class AppIterations {
 
   async fetch(binding, branch = binding.main) {
     const ref = `refs/remotes/${binding.remote}/${branch}`;
-    await this.git(binding.path, ...this.credentials(binding), "fetch", "--no-tags", binding.remote, `+refs/heads/${branch}:${ref}`);
-    return this.git(binding.path, "rev-parse", ref);
+    return this.serialRepo(async () => {
+      await this.git(binding.path, ...this.credentials(binding), "fetch", "--no-tags", binding.remote, `+refs/heads/${branch}:${ref}`);
+      return this.git(binding.path, "rev-parse", ref);
+    });
   }
 
-  async create(input, revertTarget) {
+  async create(input, revertTarget, op) {
     const binding = this.state.binding;
     if (!binding) throw new Error("请先绑定源码仓库。");
-    if (this.state.tasks.some((task) => !terminal.has(task.status) || task.outbox.length)) throw new Error("V1 同一时间只处理一个任务，请先完成当前任务。");
     const attachments = attachmentMetadata(await this.resolveAttachments(input.attachmentIds));
     const title = message(input.title, 180), description = message(input.description) || (attachments.length ? "请参考需求附件。" : ""), criteria = message(input.criteria);
     if (!title || !description) throw new Error("请填写标题和需求描述。");
@@ -223,6 +312,8 @@ export class AppIterations {
     const task = { ...binding, id: randomUUID(), title, description, criteria, base, sha: base, status: "draft", createdAt: now(), messages: [], verifications: [], outbox: [], failures: 0, ...(revertTarget ? { revertTarget } : {}) };
     if (attachments.length) task.attachments = attachments;
     this.state.tasks.unshift(task);
+    // 新任务建 Issue 和 worktree 期间，它自己的其他操作要等这一步结束。
+    if (op) this.running.set(task.id, op);
     await this.save();
     try { await this.setup(task); } catch (error) { task.error = error.message; throw error; }
   }
@@ -248,19 +339,19 @@ export class AppIterations {
       const target = this.workspace(task);
       await mkdir(this.directory(task), { recursive: true });
       const checkedOut = await this.git(target, "branch", "--show-current").catch(() => null);
-      if (checkedOut !== task.branch) await this.git(task.path, "worktree", "add", "-b", task.branch, target, task.base);
+      if (checkedOut !== task.branch) await this.serialRepo(() => this.git(task.path, "worktree", "add", "-b", task.branch, target, task.base));
       task.worktreeReady = true;
       await this.save();
     }
   }
 
-  async revert(task) {
+  async revert(task, op) {
     this.require(task, "merged", "anomaly");
     const binding = this.state.binding;
     if (!binding || binding.path !== task.path || binding.repository !== task.repository || !commitPattern.test(task.mergedSha ?? "")) throw new Error("当前绑定仓库没有可回退的合并。 ");
     const base = await this.fetch(binding);
     await this.git(binding.path, "merge-base", "--is-ancestor", task.mergedSha, base);
-    await this.create({ base, title: `回退 #${task.number}：${task.title}`.slice(0, 180), description: `回退合并提交 ${task.mergedSha}（${task.prUrl}）。不改变远程主线，直到这次回退通过验证并获批准。`, criteria: "验证被回退的行为已恢复，保留之后的无关改动。" }, task.mergedSha);
+    await this.create({ base, title: `回退 #${task.number}：${task.title}`.slice(0, 180), description: `回退合并提交 ${task.mergedSha}（${task.prUrl}）。不改变远程主线，直到这次回退通过验证并获批准。`, criteria: "验证被回退的行为已恢复，保留之后的无关改动。" }, task.mergedSha, op);
   }
 
   async applyRevert(task) {
@@ -375,7 +466,11 @@ export class AppIterations {
     if (!states.includes(task.status)) throw new Error("当前任务状态不支持此操作，请刷新后重试。");
   }
 
-  addMessage(task, role, text, attachments = []) { task.messages.push({ role, text, at: now(), ...(attachments.length ? { attachments } : {}) }); }
+  addMessage(task, role, text, attachments = [], extra = {}) {
+    const entry = { id: randomUUID(), role, text, at: now(), ...(attachments.length ? { attachments } : {}), ...extra };
+    task.messages.push(entry);
+    return entry;
+  }
 
   async activity(task, kind, text) {
     if (!text) return;
@@ -411,7 +506,7 @@ export class AppIterations {
   async addFeedback(id, text, attachmentIds) {
     const task = this.task(id);
     const acceptsFeedback = () => !this.state.updatePending && ["draft", "spec", "implementing", "verifying", "review"].includes(task.status)
-      && (!this.active || ["draft", "implement"].includes(this.active.name));
+      && (!this.operation(task) || ["draft", "implement"].includes(this.operation(task).name));
     if (!acceptsFeedback()) throw new Error("当前任务状态无法添加意见。");
     const attachments = attachmentMetadata(await this.resolveAttachments(attachmentIds));
     if (!acceptsFeedback()) throw new Error("任务状态已变化，请刷新后再添加意见。");
@@ -422,8 +517,69 @@ export class AppIterations {
     await this.save();
   }
 
+  async ask(id, text, attachmentIds) {
+    const task = this.task(id);
+    if (this.state.updatePending) throw new Error("本地更新正在进行，请稍后再提问。");
+    if (this.asking.has(task.id)) throw new Error("答疑 Agent 还在回答上一个问题，请稍候。");
+    const attachments = attachmentMetadata(await this.resolveAttachments(attachmentIds));
+    const question = message(text) || (attachments.length ? "请看我补充的附件。" : "");
+    if (!question) throw new Error("请填写问题或补充要求。");
+    if (this.asking.has(task.id)) throw new Error("答疑 Agent 还在回答上一个问题，请稍候。");
+    const entry = this.addMessage(task, "user", question, attachments, { channel: "ask" });
+    const controller = new AbortController();
+    const job = { controller };
+    this.asking.set(task.id, job);
+    const saved = this.save();
+    job.promise = saved.then(() => this.answer(task, entry, controller.signal)).finally(() => { if (this.asking.get(task.id) === job) this.asking.delete(task.id); });
+    void job.promise.catch(() => {});
+    await saved;
+  }
+
+  async answer(task, entry, signal) {
+    const reply = (text, extra) => this.addMessage(task, "helper", text, [], { replyTo: entry.id, ...extra });
+    try {
+      if (!this.assistant) throw new Error("当前环境没有可用的答疑 Agent。");
+      const files = entry.attachments?.length ? await this.resolveAttachments(entry.attachments.map(({ id }) => id)) : [];
+      const latest = task.verifications.at(-1);
+      const stream = this.streams.get(task.id) ?? "";
+      const prompt = assistantPrompt(task, { question: entry.text, stream, verification: latest ? this.verificationSummary(task, latest) : "" }) + localAttachmentPrompt(files);
+      const cwd = task.worktreeReady && await realpath(this.workspace(task)).catch(() => null) ? this.workspace(task) : task.path;
+      const result = await withIterationEnvironment((env) => this.assistant(prompt, { env, workingDirectory: cwd, signal, imagePaths: files.filter((file) => file.mediaType).map((file) => file.path) }));
+      if (signal.aborted) throw new Error("已停止回答。");
+      const { answer, forward } = parseAssistantReply(result?.finalResponse ?? result);
+      if (!answer) throw new Error("答疑 Agent 没有返回回答。");
+      if (forward && acceptsForward(task)) {
+        this.queueForward(task, entry, forward);
+        reply(answer, { forwarded: true });
+      } else reply(answer, forward ? { suggestion: forward } : {});
+    } catch (error) {
+      const reason = signal.aborted ? "已停止回答。" : error.message;
+      // 答疑失败时不丢掉用户的要求：任务未结束就按原文排队给主 Agent，与以前的行为一致。
+      if (!signal.aborted && acceptsForward(task)) {
+        this.queueForward(task, entry, entry.text);
+        reply(`答疑 Agent 没能回答：${reason}\n原消息已转交主 Agent，会在下一轮处理。`, { failed: true, forwarded: true });
+      } else reply(`答疑 Agent 没能回答：${reason}`, { failed: true });
+    } finally { await this.save(); }
+  }
+
+  queueForward(task, entry, text) {
+    task.pendingFeedback = [...(task.pendingFeedback ?? []), `用户在对话中提出（由答疑 Agent 整理）：\n${text}`];
+    entry.forwarded = now();
+  }
+
+  async forward(id, messageId) {
+    const task = this.task(id);
+    const entry = task.messages.find((item) => item.id === messageId && item.role === "user" && item.channel === "ask");
+    if (!entry) throw new Error("找不到这条消息。");
+    if (!acceptsForward(task)) throw new Error("主 Agent 不会再运行这个任务，有新要求请新建迭代任务。");
+    if (entry.forwarded) throw new Error("这条消息已经转交过。");
+    this.queueForward(task, entry, entry.text);
+    await this.save();
+  }
+
   consumeFeedback(task, text) {
     const feedback = [text, ...(task.pendingFeedback ?? [])].filter(Boolean).join("\n\n");
+    if (task.pendingFeedback?.length) for (const entry of task.messages) if (entry.forwarded && !entry.delivered) entry.delivered = now();
     task.pendingFeedback = [];
     return feedback;
   }
@@ -440,11 +596,24 @@ export class AppIterations {
   }
 
   async agentTurn(task, phase, feedback) {
-    const signal = this.active.controller.signal;
+    const op = this.operation(task);
+    const signal = this.signal(task);
+    const release = await this.agentGate.acquire(signal, async () => {
+      if (op) op.waiting = "agent";
+      await this.activity(task, "agent", `排队：已有 ${this.parallel()} 个任务的 Agent 在运行，前面的结束后开始`);
+    });
+    if (op) op.waiting = null;
+    try { await this.runAgentTurn(task, phase, feedback, signal); }
+    finally { release(); this.streams.delete(task.id); }
+  }
+
+  async runAgentTurn(task, phase, feedback, signal) {
     const runtime = this.state.runtime ?? "app-server";
-    const history = task.messages.slice(-8).map((item) => `${item.role}：${item.text}`).join("\n");
+    const thread = mainThread(task.messages).slice(-8);
+    const history = thread.map((item) => `${item.role}：${item.text}`).join("\n");
     const access = this.state.access ?? "full";
-    const groups = [task.attachments, ...task.messages.slice(-8).map((entry) => entry.attachments)].filter((group) => group?.length);
+    const forwarded = task.messages.slice(-12).filter((entry) => entry.channel === "ask" && entry.forwarded);
+    const groups = [task.attachments, ...thread.map((entry) => entry.attachments), ...forwarded.map((entry) => entry.attachments)].filter((group) => group?.length);
     const files = new Map();
     for (const group of groups) {
       for (const file of await this.resolveAttachments(group.map(({ id }) => id))) files.set(file.id, file);
@@ -457,7 +626,7 @@ export class AppIterations {
       onThread: async (threadId) => { task[runtime === "app-server" ? "appServerThreadId" : "threadId"] = threadId; await this.save(); },
       onApproval: (card, signal) => this.requestAgentApproval(task, card, signal),
       dismissApproval: (id) => this.approvals.get(id)?.finish(false),
-      onDelta: (text) => { this.stream = text ? { taskId: task.id, text } : null; },
+      onDelta: (text) => { if (text) this.streams.set(task.id, text); else this.streams.delete(task.id); },
       onEvent: async ({ type, item }) => {
         if (item?.type === "command_execution" && ["item.started", "item.completed"].includes(type)) await this.activity(task, "agent", `${type === "item.started" ? "开始" : `结束（${item.exit_code ?? "—"}）`} · ${item.command}`);
         if (item?.type === "file_change" && type === "item.completed") await this.activity(task, "agent", item.changes.map(({ kind, path }) => `${kind} ${path}`).join("\n"));
@@ -469,17 +638,72 @@ export class AppIterations {
     task.summary = summary;
   }
 
+  async mergeInProgress(task) {
+    return Boolean(await this.git(this.workspace(task), "rev-parse", "-q", "--verify", "MERGE_HEAD").catch(() => ""));
+  }
+
+  /**
+   * 实现阶段每轮开始前把最新主线合进任务分支。
+   * 返回 null（已包含主线）、{ merged }（合并成功）、{ conflict, mainHead }（有冲突，交给 Agent 解决）或 { skipped }。
+   */
+  async integrateMain(task) {
+    const cwd = this.workspace(task);
+    if (task.mergeConflict && await this.mergeInProgress(task)) return { conflict: task.mergeConflict.files, mainHead: task.mergeConflict.mainHead };
+    task.mergeConflict = null;
+    let mainHead;
+    try { mainHead = await this.fetch(task); }
+    catch (error) { return { skipped: `无法获取最新主线（${error.message.split("\n")[0]}），这一轮先不合入。` }; }
+    try { await this.git(cwd, "merge-base", "--is-ancestor", mainHead, "HEAD"); task.mainChanged = null; return null; } catch { /* 主线有新提交 */ }
+    if (await this.git(cwd, "status", "--porcelain")) return { skipped: "工作目录有未提交改动，这一轮先不合入主线。" };
+    try { await this.git(cwd, "merge", "--no-edit", mainHead); }
+    catch (error) {
+      const files = (await this.git(cwd, "diff", "--name-only", "--diff-filter=U")).split(/\r?\n/).filter(Boolean);
+      if (!files.length) { await this.git(cwd, "merge", "--abort").catch(() => {}); throw error; }
+      task.mergeConflict = { mainHead, files, at: now() };
+      task.mainChanged = null;
+      await this.activity(task, "agent", `合入主线 ${mainHead.slice(0, 10)} 有冲突：${files.join("、")}。交给 Agent 解决。`);
+      this.audit(task, `合入主线 ${mainHead} 有冲突，交给 Agent 解决：\n${files.map((file) => `- ${file}`).join("\n")}`);
+      await this.save();
+      return { conflict: files, mainHead };
+    }
+    this.setCandidateSha(task, await this.head(task));
+    task.mainChanged = null;
+    await this.activity(task, "agent", `已合入主线 ${mainHead.slice(0, 10)}`);
+    this.audit(task, `已合入主线 ${mainHead}`);
+    await this.save();
+    return { merged: mainHead };
+  }
+
+  integrationInstruction(integration) {
+    if (integration?.conflict) return `平台把最新主线 ${integration.mainHead} 合进本任务分支时有冲突（主线上有其他任务合并的改动），冲突文件：\n${integration.conflict.map((file) => `- ${file}`).join("\n")}\n请先解决这些冲突：保留主线和本任务双方的改动意图，删掉所有冲突标记（<<<<<<<、=======、>>>>>>>）。不要执行 git commit 或 git merge --abort，平台会完成合并提交。解决后再做本轮的其他工作。`;
+    if (integration?.merged) return `平台已把最新主线 ${integration.merged} 合进本任务分支（包含其他任务合并的改动）。请确认本任务的改动和这些改动一起仍然正确。`;
+    return "";
+  }
+
   async commit(task, phase) {
     const cwd = this.workspace(task);
     await this.git(cwd, "add", "-A");
+    if (await this.mergeInProgress(task)) {
+      const check = await this.git(cwd, "diff", "--cached", "--check").then(() => "", (error) => error.message);
+      const leftovers = check.split(/\r?\n/).filter((line) => /conflict marker/i.test(line));
+      if (leftovers.length) {
+        // 不要 git reset：它会清掉 MERGE_HEAD，把带冲突标记的文件变成普通提交。
+        throw new Error(`合入主线的冲突还没有解决干净，请让 Agent 继续处理：\n${leftovers.slice(0, 20).join("\n")}`);
+      }
+    }
     const changes = (await this.git(cwd, "diff", "--cached", "--name-only", "--no-renames", "-z")).split("\0").filter(Boolean);
     if (phase === "spec" && changes.some((file) => !file.startsWith(`${this.acceptance(task)}/`))) {
       await this.git(cwd, "restore", "--staged", "--", ".");
       throw new Error("验收阶段只能提交验收测试目录。请让 Agent 整理越界改动后重试。");
     }
-    if (changes.length) {
+    const merging = await this.mergeInProgress(task);
+    if (changes.length || merging) {
       const summary = task.summary.split(/\r?\n/).find((line) => line.trim())?.slice(0, 80) || task.title;
-      await this.git(cwd, "commit", "-m", `iter #${task.number}: ${summary}`);
+      await this.git(cwd, "commit", "-m", `iter #${task.number}: ${merging ? `合入主线并解决冲突；${summary}` : summary}`);
+    }
+    if (merging) {
+      this.audit(task, `已解决与主线 ${task.mergeConflict?.mainHead ?? ""} 的冲突`);
+      task.mergeConflict = null;
     }
     this.setCandidateSha(task, await this.head(task));
     await this.save();
@@ -633,8 +857,9 @@ export class AppIterations {
     const attachments = attachmentMetadata(await this.resolveAttachments(attachmentIds));
     const userText = message(text) || (attachments.length ? "请参考我补充的附件。" : "");
     if (userText) this.addMessage(task, "user", userText, attachments);
+    const behind = Boolean(task.mainChanged || task.mergeConflict);
     const feedback = this.consumeFeedback(task, userText);
-    if (task.status === "review" && !feedback) throw new Error("请输入返工意见。");
+    if (task.status === "review" && !feedback && !behind) throw new Error("请输入返工意见。");
     if (feedback) this.audit(task, `修改意见\n\n${feedback}`);
     task.status = "implementing";
     task.failures = 0;
@@ -642,6 +867,9 @@ export class AppIterations {
     await this.flush(task);
     let instruction = feedback;
     while (task.failures < this.state.retryLimit) {
+      const integration = await this.integrateMain(task);
+      if (integration?.skipped) await this.activity(task, "agent", integration.skipped);
+      instruction = [instruction, this.integrationInstruction(integration)].filter(Boolean).join("\n\n");
       await this.agentTurn(task, "implement", instruction);
       await this.commit(task, "implement");
       await this.publish(task);
@@ -678,10 +906,22 @@ export class AppIterations {
     task.status = "verifying";
     task.verifications.push(record);
     this.queue(task, "status", { sha: record.sha, state: "pending", description: `AutoResearch 验证 #${id}` });
-    const signal = this.active.controller.signal;
+    const op = this.operation(task);
+    const signal = this.signal(task);
+    let release = null;
     try {
       await this.flush(task);
+      // 验证要安装依赖、构建并启动 Electron，同一时间只跑一个，其余排队。
+      release = await this.verifyGate.acquire(signal, async () => {
+        if (op) op.waiting = "verify";
+        record.queued = true;
+        await this.activity(task, "verify", "排队：等待其他任务的验证结束");
+      });
+      if (op) op.waiting = null;
+      record.queued = false;
     } catch (error) {
+      if (op) op.waiting = null;
+      record.queued = false;
       record.result = "interrupted";
       record.finishedAt = now();
       task.status = "review";
@@ -696,9 +936,10 @@ export class AppIterations {
     } catch (error) {
       record.result = signal.aborted ? "interrupted" : "failure";
       record.error = error.message;
-    }
+    } finally { release(); }
     record.finishedAt = now();
-    record.screenshots = (await readdir(join(output, "screenshots"), { recursive: true }).catch(() => [])).filter((name) => /\.png$/i.test(name));
+    try { record.screenshots = await collectValidationScreenshots(join(output, "screenshots")); }
+    catch (error) { record.error = [record.error, `无法读取验证截图：${error.message}`].filter(Boolean).join("\n"); }
     task.failures = record.result === "failure" ? task.failures + 1 : 0;
     task.status = "review";
     this.queue(task, "status", { sha: record.sha, state: record.result === "interrupted" ? "error" : record.result, description: `AutoResearch 验证 #${id}` });
@@ -749,7 +990,8 @@ export class AppIterations {
       catch (error) {
         const files = await this.git(cwd, "diff", "--name-only", "--diff-filter=U");
         if (files) await this.git(cwd, "merge", "--abort");
-        throw new Error(files ? `更新主线时发生冲突：\n${files}` : error.message);
+        if (files) task.mainChanged = { sha: mainHead, at: now(), conflict: true };
+        throw new Error(files ? `更新主线时发生冲突：\n${files}\n点「要求再改」，Agent 会在下一轮合入主线并解决冲突，然后重新验证。` : error.message);
       }
       const sha = await this.head(task);
       if (sha !== approval.sha) {
@@ -767,12 +1009,19 @@ export class AppIterations {
       const pr = await hub.api(`/pulls/${task.pr}`);
       if (pr.merged) { await this.checkRemote(task, pr); await this.flush(task); return; }
       if (pr.state !== "open" || pr.head.sha !== approval.sha || await this.head(task) !== approval.sha || await this.tree(task, approval.sha) !== task.freeze.hash || await this.git(cwd, "status", "--porcelain") || !(await hub.verified(approval.sha))) throw new Error("合并前提交、验收冻结或验证状态已变化。");
-      if (this.active.controller.signal.aborted) throw new Error("操作已停止。");
+      if (this.signal(task).aborted) throw new Error("操作已停止。");
       const merged = await hub.merge(task.pr, approval.sha);
       if (!merged?.merged || !commitPattern.test(merged.sha)) throw new Error("GitHub 尚未确认合并，请同步任务检查状态。");
       task.mergeReceipt = { head: approval.sha, sha: merged.sha, approval };
       await this.save();
       await this.finishMerged(task, merged.sha);
+      if (this.installer && !this.global && this.running.size <= 1 && !this.preview) {
+        const packaging = { name: "packageUpdate", controller: new AbortController() };
+        this.global = packaging;
+        try { await this.packageUpdate(task); }
+        catch (error) { task.error = `已合并 · 安装包流程未完成：${error.message}`; }
+        finally { if (this.global === packaging) this.global = null; }
+      }
     } catch (error) {
       if (!terminal.has(task.status) && task.status !== "spec" && !task.mergeReceipt) {
         if (task.approval) this.audit(task, `批准已失效 · 合并中止 · ${error.message}`);
@@ -790,6 +1039,12 @@ export class AppIterations {
     task.status = "merged";
     task.mergedSha = sha;
     this.audit(task, `已合并 · ${sha}`);
+    // 其他进行中的任务基于旧主线：下一轮开始前合入新主线，合并前也会再合一次并重新验证。
+    for (const other of this.state.tasks) {
+      if (other === task || terminal.has(other.status) || !other.worktreeReady) continue;
+      other.mainChanged = { number: task.number, title: task.title, sha, at: now() };
+      await this.activity(other, "agent", `主线已合入 #${task.number}「${task.title}」。下一轮开始前会把新主线合并进来。`);
+    }
     this.queue(task, "close", { path: `/issues/${task.number}`, reason: "completed" });
     this.labels(task);
     await this.flush(task);
@@ -809,7 +1064,7 @@ export class AppIterations {
       const root = await this.checkedDirectory(task);
       const target = await realpath(cwd);
       if (target !== join(root, "worktree")) throw new Error("任务工作目录越界，已保留供检查。");
-      await this.git(task.path, "worktree", "remove", cwd);
+      await this.serialRepo(() => this.git(task.path, "worktree", "remove", cwd));
     }
     task.worktreeReady = false;
     const ref = `refs/heads/${task.branch}`;
@@ -825,7 +1080,7 @@ export class AppIterations {
     }
     const local = await this.git(task.path, "rev-parse", "--verify", ref).catch(() => null);
     if (local && local !== expected) throw new Error("本地任务分支已变化，已保留供检查。");
-    if (local) await this.git(task.path, "branch", "-D", "--", task.branch);
+    if (local) await this.serialRepo(() => this.git(task.path, "branch", "-D", "--", task.branch));
     await this.save();
   }
 
@@ -853,6 +1108,40 @@ export class AppIterations {
     if (!task.pr) return;
     const pr = await this.hub(task).api(`/pulls/${task.pr}`);
     if (pr.merged) await this.checkRemote(task, pr);
+  }
+
+  installerBinding(task) {
+    this.require(task, "merged");
+    const binding = this.state.binding;
+    if (!this.installer || !binding || binding.path !== task.path || binding.repository !== task.repository) throw new Error("请在 AutoResearch Windows 安装版中绑定此任务的源码仓库。");
+    if (!commitPattern.test(task.mergedSha ?? "")) throw new Error("没有可用于打包的合并提交。");
+    return binding;
+  }
+
+  async packageUpdate(task) {
+    const binding = this.installerBinding(task);
+    this.installerProgress = "确认已合并的 GitHub 主线";
+    try {
+      const sha = await this.fetch(binding);
+      if (!commitPattern.test(sha)) throw new Error("无法确认 GitHub 主线提交。");
+      await this.git(binding.path, "merge-base", "--is-ancestor", task.mergedSha, sha);
+      task.installer = await this.buildInstaller({ binding, sha, installedVersion: this.installer.version, git: this.git.bind(this), run: this.run, onProgress: (text) => { this.installerProgress = text; } });
+      this.audit(task, `已归档 Windows 安装包 ${task.installer.version} · ${sha}`);
+      await this.save();
+    } finally { this.installerProgress = null; }
+    await this.openInstaller(task);
+  }
+
+  async openInstaller(task) {
+    const binding = this.installerBinding(task);
+    const receipt = task.installer;
+    if (!receipt || compareInstallerVersions(receipt.version, this.installer.version) <= 0) throw new Error("当前没有可打开的新版本安装包。");
+    this.installerProgress = "校验归档安装包";
+    try {
+      const path = await verifyArchivedInstaller(join(binding.path, "versions"), receipt);
+      this.installerProgress = "等待确认安装";
+      await this.installer.prompt({ ...receipt, path });
+    } finally { this.installerProgress = null; }
   }
 
   async update(task) {

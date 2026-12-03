@@ -35,7 +35,7 @@ test("创建课题 Conda 环境时预填默认保存位置，并可提交自定�
     await savePath.fill(customPrefix);
     await expect(savePath).toHaveValue(customPrefix);
   } finally {
-    await captureFixture(app, info.outputPath("conda-save-path.png"));
+    await captureFixture(app, info.outputPath("conda-save-path.png"), dialog);
   }
 
   await submit.click();

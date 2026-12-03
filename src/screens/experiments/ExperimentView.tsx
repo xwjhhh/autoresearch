@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ChevronRight, CircleAlert, FileText, Folder, FolderOpen, Lightbulb, LoaderCircle, Pencil, Play, Plus, RefreshCw, Sparkles, Square, Terminal } from "lucide-react";
 import { ChatAttachments, ChatComposer } from "../../components/ChatComposer";
 import type { ChatAttachment } from "../../types";
-import type { DesktopBridge, Experiment, ExperimentConversation, ExperimentEvent, Idea, IdeaStatus, ExperimentFileNode, ExperimentJob, ExperimentJobStatus, ExperimentSettings, ExperimentSnapshot, ExperimentSummary, ExperimentUpdate, Paper, Project } from "../../types";
+import type { DesktopBridge, ReproStageAction, ReproStageId, Experiment, ExperimentConversation, ExperimentEvent, Idea, IdeaStatus, ExperimentFileNode, ExperimentJob, ExperimentJobStatus, ExperimentSettings, ExperimentSnapshot, ExperimentSummary, ExperimentUpdate, Paper, Project } from "../../types";
 import { Modal } from "../../components/Shared";
 import { Markdown } from "../../components/markdown.jsx";
 import { AgentQuestionDialog } from "../../components/AgentQuestionDialog";
@@ -10,6 +10,7 @@ import { TerminalDock, type TerminalTab } from "./TerminalDock";
 import { ExperimentSidebar, verdictLabels, type ExperimentSelection } from "./ExperimentSidebar";
 import { DesignedExperimentModal, IdeaDetail, IdeaEditorModal, type DesignedExperimentInput } from "./IdeaWorkbench";
 import { DiffTab } from "./DiffTab";
+import { ReproRecordView, StageBar, StageHeader } from "./StagePanel";
 import "./screen.css";
 
 type PanelTab = "record" | "diff" | "jobs" | "files";
@@ -35,9 +36,17 @@ export function applyExperimentUpdate(current: ExperimentSnapshot, update: Exper
     next = { ...next, jobs: [...jobs.values()].sort((a, b) => a.id.localeCompare(b.id)) };
   }
   if (typeof update.record === "string") next = { ...next, record: update.record };
+  if (update.repro !== undefined) next = { ...next, repro: update.repro };
   if (update.live !== undefined) next = { ...next, live: update.live };
   if (update.liveConversationId !== undefined) next = { ...next, liveConversationId: update.liveConversationId };
   return next;
+}
+
+/** 分阶段复现里当前要看的会话：等你确认的阶段优先，其次是进行中的阶段。 */
+export function currentStageConversation(experiment: Experiment): string | null {
+  const items = experiment.stages?.items ?? [];
+  const current = items.find((item) => item.status === "review") ?? items.find((item) => item.status === "active");
+  return current?.conversationId ?? null;
 }
 
 export function experimentStatus(experiment: Pick<Experiment, "agent" | "error" | "pendingQuestion">, pendingJobs: number, runningJobs: number): { label: string; tone: Tone } {
@@ -184,7 +193,7 @@ export function ExperimentView({ project, api = window.autoresearch, intent = nu
         setActiveConversationByExperiment((current) => {
           const selected = current[next.experiment.id];
           if (selected && next.experiment.conversations.some((item) => item.id === selected)) return current;
-          const first = next.experiment.conversations[0]?.id;
+          const first = currentStageConversation(next.experiment) ?? next.experiment.conversations[0]?.id;
           return first ? { ...current, [next.experiment.id]: first } : current;
         });
       })
@@ -227,6 +236,16 @@ export function ExperimentView({ project, api = window.autoresearch, intent = nu
   const experiment = snapshot?.experiment ?? null;
   const activeConversationId = currentId ? activeConversationByExperiment[currentId] ?? null : null;
   const activeConversation = experiment?.conversations.find((item) => item.id === activeConversationId) ?? experiment?.conversations[0] ?? null;
+  // 平台自动进入下一阶段时，如果你正在看上一个阶段的会话，就跟着切过去。
+  const stageConversationId = experiment ? currentStageConversation(experiment) : null;
+  const followed = useRef<{ experimentId: string; conversationId: string | null } | null>(null);
+  useEffect(() => {
+    if (!experiment) return;
+    const previous = followed.current?.experimentId === experiment.id ? followed.current.conversationId : undefined;
+    followed.current = { experimentId: experiment.id, conversationId: stageConversationId };
+    if (previous === undefined || !stageConversationId || previous === stageConversationId) return;
+    setActiveConversationByExperiment((current) => current[experiment.id] === previous ? { ...current, [experiment.id]: stageConversationId } : current);
+  }, [experiment?.id, stageConversationId]);
   const update = (experimentId: string, patch: Partial<ExperimentSnapshot>) => setSnapshot((current) => current?.experiment.id === experimentId ? { ...current, ...patch } : current);
 
   const create = async (input: { paperId: string; goal: string; code: string; settings: ExperimentSettings }) => {
@@ -319,6 +338,13 @@ export function ExperimentView({ project, api = window.autoresearch, intent = nu
     return Boolean(next);
   };
 
+  const stageAction = async (stageId: ReproStageId, action: ReproStageAction, text = "") => {
+    if (!experiment) return false;
+    const next = await act("stage", () => api.experimentStageAction(project.id, experiment.id, stageId, action, text));
+    if (next) update(experiment.id, { experiment: next });
+    return Boolean(next);
+  };
+
   const answerQuestion = async (requestId: string, answers: Record<string, string>) => {
     if (!experiment || !activeConversation) return false;
     const next = await act("answer-question", () => api.answerExperimentQuestion(project.id, experiment.id, activeConversation.id, requestId, answers));
@@ -385,7 +411,7 @@ export function ExperimentView({ project, api = window.autoresearch, intent = nu
             {experiment.baselineId ? <button type="button" className="exp-link exp-header-link" onClick={() => select({ type: "experiment", id: experiment.baselineId! })}>基线 {experiment.baselineId}</button> : <span className="exp-paper">无基线</span>}
           </>
           : <span className="exp-paper" title={experiment.paperTitle}>论文 <strong>{experiment.paperId}</strong></span>}
-        <Pill {...experimentStatus(experiment, pending, running)} />
+        <Pill {...experimentStatus(experiment.stages && activeConversation ? activeConversation : experiment, pending, running)} />
         {verdict && <span className={`exp-pill exp-pill--${verdict.tone}`} title={experiment.outcome?.summary}>{verdict.label}</span>}
         {designed && budget && (budget.maxJobs || budget.maxHours) && <span className="exp-budget-usage" title="手动运行的命令不计入预算">
           预算 {budget.maxJobs ? `${usage.jobs}/${budget.maxJobs} 个任务` : ""}{budget.maxJobs && budget.maxHours ? " · " : ""}{budget.maxHours ? `${usage.hours.toFixed(1)}/${budget.maxHours} 小时` : ""}
@@ -419,10 +445,18 @@ export function ExperimentView({ project, api = window.autoresearch, intent = nu
         : !currentId ? <div className="exp-loading">从左侧选一个设想或实验。</div>
         : !snapshot ? <div className="exp-loading"><LoaderCircle className="spin" size={16} />正在打开实验</div>
         : <>
-          <ConversationTabs conversations={experiment?.conversations ?? []} activeId={activeConversation?.id ?? ""} onSelect={(conversationId) => {
+          {experiment?.stages ? <div className="exp-stagebox">
+            <StageBar experiment={experiment} activeConversationId={activeConversation?.id ?? ""} busy={busy} onCreateConversation={createConversation}
+              onStartNext={(stageId) => void stageAction(stageId, "start")}
+              onSelect={(conversationId) => {
+                if (currentId) setActiveConversationByExperiment((current) => ({ ...current, [currentId]: conversationId }));
+                setTerminalTab("agent");
+              }} />
+            {activeConversation?.stageId && <StageHeader key={`stage:${activeConversation.id}`} experiment={experiment} conversation={activeConversation} repro={snapshot.repro} busy={busy === "stage"} onAction={stageAction} />}
+          </div> : <ConversationTabs conversations={experiment?.conversations ?? []} activeId={activeConversation?.id ?? ""} onSelect={(conversationId) => {
             if (currentId) setActiveConversationByExperiment((current) => ({ ...current, [currentId]: conversationId }));
             setTerminalTab("agent");
-          }} onCreate={createConversation} busy={busy === "conversation-create"} />
+          }} onCreate={createConversation} busy={busy === "conversation-create"} />}
           {activeConversation && <Conversation key={`conversation:${activeConversation.id}`} snapshot={snapshot} conversation={activeConversation} busyKey={busy} onJobAction={jobAction} onFocusJob={focusJob} />}
           {activeConversation && <Composer key={`composer:${activeConversation.id}`} api={api} conversation={activeConversation} pending={conversationPending} running={conversationRunning} busy={busy === "send" || busy === "stop"} onSend={send} onStop={() => void act("stop", () => api.stopExperiment(project.id, snapshot.experiment.id, activeConversation.id))} />}
         </>}
@@ -721,6 +755,7 @@ function RecordTab({ api, projectId, snapshot, busyKey, onSaveRecord, onError }:
   const [draft, setDraft] = useState<string | null>(null);
   const file = recordFileOf(snapshot.experiment);
   const open = () => void api.openExperimentPath(projectId, snapshot.experiment.id, file).catch((reason) => onError(cleanError(reason)));
+  if (snapshot.repro) return <ReproRecordView experiment={snapshot.experiment} repro={snapshot.repro} onOpen={open} />;
   if (draft !== null) return <div className="exp-record-edit">
     <label htmlFor="exp-record">编辑 {file}</label>
     <textarea id="exp-record" value={draft} onChange={(event) => setDraft(event.target.value)} spellCheck={false} />
@@ -829,7 +864,7 @@ function NewExperimentModal({ papers, initialPaperId, initialGoal, busy, error, 
       </label>
       <label>要做什么
         <textarea name="goal" rows={4} required maxLength={4000} autoFocus defaultValue={initialGoal} placeholder="例如：复现 Table 2 里 HumanEval 和 MBPP 的结果。机器只有一张 4090。" />
-        <small>写一句话就够。agent 会先读论文，回你一份计划，之后随时可以在对话里改。</small>
+        <small>写一句话就够。复现分 7 个阶段，agent 先确定要复现的数字和允许误差，等你确认后再往下做。</small>
       </label>
       <label>代码（可选）
         <input name="code" maxLength={1000} placeholder="仓库地址或本地路径；留空则由 agent 从论文里找" />

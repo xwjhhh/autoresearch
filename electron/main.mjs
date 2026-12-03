@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile, copyFile } from
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
-import { resolveDefaultDataRoot } from "./data-path.mjs";
+import { resolveDefaultDataRoot, resolveDefaultEnvironmentRoot } from "./data-path.mjs";
 import { discoverProjectDirectories, isProjectId, projectDirectoryName, renameProjectDirectory } from "./project-directories.mjs";
 import { importIntoProject, listProjectFiles, resolveProjectEntry } from "./project-files.mjs";
 import { getCodexSdkStatus, runCodexSdk } from "./codex-sdk.mjs";
@@ -1618,6 +1618,7 @@ let mainWindow;
 let experiments;
 const environments = new ProjectEnvironmentService({
   dataRoot: () => dataRoot,
+  environmentRoot: () => resolveDefaultEnvironmentRoot({ dataRoot, isolated: launch.preview || Boolean(launch.data) }),
   project: async (projectId) => ({ title: (await loadProject(projectId)).project.title }),
   experiments: async (projectId) => experiments ? experiments.list(projectId) : [],
   notify: async (...args) => experiments?.notify(...args),
@@ -1727,6 +1728,7 @@ function registerHandlers() {
     "experiment:run": ({ projectId, experimentId, input }) => experiments.runCommand(projectId, experimentId, input),
     "experiment:terminal": ({ projectId, experimentId, path }) => experiments.openTerminal(projectId, experimentId, path),
     "experiment:record": ({ projectId, experimentId, text }) => experiments.saveRecord(projectId, experimentId, text),
+    "experiment:stage": ({ projectId, experimentId, stageId, action, text }) => experiments.stageAction(projectId, experimentId, stageId, action, text),
     "experiment:files": ({ projectId, experimentId }) => experiments.listFiles(projectId, experimentId),
     "experiment:diff": ({ projectId, experimentId }) => experiments.diff(projectId, experimentId),
   })) ipcMain.handle(channel, async (_event, payload) => {
@@ -1915,8 +1917,9 @@ function registerHandlers() {
 }
 
 function createWindow() {
+  const hiddenTestWindow = Boolean(launch.profile && launch.data && process.env.AUTORESEARCH_E2E_HIDDEN === "1");
   mainWindow = new BrowserWindow({
-    show: !(launch.profile && launch.data && process.env.AUTORESEARCH_E2E_HIDDEN === "1"),
+    show: !hiddenTestWindow,
     width: 1480,
     height: 940,
     minWidth: 1080,
@@ -1928,6 +1931,7 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      offscreen: hiddenTestWindow,
     },
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -1950,22 +1954,55 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(async () => {
     app.setAppUserModelId("io.autoresearch.desktop");
     await initializeDataRoot();
+    const checkResearchIdle = async () => {
+      const entries = await Promise.all([...experiments.entries.values()].map((entry) => entry.catch(() => null)));
+      if (activePaperAnalyses.size || activePaperAgents.size || paperAgentRuns.size || discussionAgentRuns.size || await environments.hasOperations()
+        || entries.some((entry) => [...(entry?.conversations.values() ?? [])].some((runtime) => runtime.turn)
+          || [...(entry?.jobs.values() ?? [])].some((job) => job.status === "running"))) throw new Error("请等当前研究任务完成后再打开安装程序或重启。");
+    };
     if (!launch.preview) iterations = new AppIterations({
       profile: app.getPath("userData"),
       resolveAttachments: (ids) => chatAttachments.resolve(ids),
       getDataRoot: () => dataRoot,
       appRoot: !app.isPackaged && !isDev ? dirname(here) : undefined,
+      installer: app.isPackaged && process.platform === "win32" ? {
+        version: app.getVersion(),
+        prompt: async ({ version, path }) => {
+          const options = { type: "info", title: "AutoResearch 更新", message: `AutoResearch ${version} 已准备好`, detail: "安装包已校验。现在打开 Windows 安装向导？", buttons: ["打开安装向导", "稍后安装"], defaultId: 0, cancelId: 1, noLink: true };
+          const result = mainWindow && !mainWindow.isDestroyed() ? await dialog.showMessageBox(mainWindow, options) : await dialog.showMessageBox(options);
+          if (result.response === 1) return;
+          await checkResearchIdle();
+          const error = await shell.openPath(path);
+          if (error) throw new Error(`无法打开 Windows 安装向导：${error}`);
+        },
+      } : undefined,
       restart: async (phase) => {
         if (phase === "check") {
-          const entries = await Promise.all([...experiments.entries.values()].map((entry) => entry.catch(() => null)));
-          if (activePaperAnalyses.size || activePaperAgents.size || paperAgentRuns.size || discussionAgentRuns.size || await environments.hasOperations()
-            || entries.some((entry) => [...(entry?.conversations.values() ?? [])].some((runtime) => runtime.turn)
-              || [...(entry?.jobs.values() ?? [])].some((job) => job.status === "running"))) throw new Error("请等当前研究任务完成后再更新并重启。");
+          await checkResearchIdle();
           return { executable: process.execPath, args: [app.getAppPath(), ...process.argv.slice(2)] };
         } else {
           if (phase === "relaunch") app.relaunch({ args: [app.getAppPath(), ...process.argv.slice(2)] });
           setImmediate(() => app.quit());
         }
+      },
+      // 答疑 Agent：独立的只读 Codex 会话，与主 Agent 并行，不能改文件、不联网。
+      assistant: async (prompt, options) => {
+        const agent = await llmService.agentRuntime();
+        const settings = await currentSettings();
+        return runCodexSdk(prompt, {
+          codexHome,
+          ...options,
+          timeoutMs: 15 * 60_000,
+          model: agent.model,
+          configOverrides: agent.configOverrides,
+          extraEnv: agent.env,
+          ...(settings.reasoningEffort ? { reasoningEffort: settings.reasoningEffort } : {}),
+          sandboxMode: "read-only",
+          approvalPolicy: "never",
+          networkAccessEnabled: false,
+          webSearchMode: "disabled",
+          maxAttempts: 3,
+        });
       },
       agent: async (prompt, { runtime, access = "full", ...options }) => {
         const agent = await llmService.agentRuntime();

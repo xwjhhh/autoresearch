@@ -67,6 +67,27 @@ export function npmCommand(args) {
   return process.platform === "win32" ? ["cmd.exe", ["/d", "/c", "npm.cmd", ...args]] : ["npm", args];
 }
 
+export async function collectValidationScreenshots(directory) {
+  const entries = async (path) => readdir(path, { withFileTypes: true }).catch((error) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  const screenshots = [];
+  for (const step of await entries(directory)) {
+    if (!step.isDirectory() || !/^\d+$/.test(step.name)) continue;
+    const stepDir = join(directory, step.name);
+    for (const scenario of await entries(stepDir)) {
+      if (!scenario.isDirectory()) continue;
+      const marked = join(stepDir, scenario.name, "qa-shots");
+      if (!(await lstat(marked).catch((error) => { if (error.code !== "ENOENT") throw error; }))?.isDirectory()) continue;
+      for (const file of await entries(marked)) {
+        if (file.isFile() && /\.png$/i.test(file.name)) screenshots.push(join(step.name, scenario.name, "qa-shots", file.name));
+      }
+    }
+  }
+  return screenshots.sort();
+}
+
 export async function validateCandidate(options) {
   return withIterationEnvironment((env) => runValidation({ ...options, env }));
 }

@@ -1,6 +1,6 @@
 {
   "name": "autoresearch-desktop",
-  "version": "0.8.3",
+  "version": "1.0.0",
   "description": "Local-first research workspace with literature discussion and idea review",
   "author": "AutoResearch",
   "private": true,
@@ -13,8 +13,8 @@
     "test:codex-protocol": "node scripts/check-codex-app-server.mjs",
     "test:e2e": "node node_modules/playwright/cli.js test",
     "archive:version": "node scripts/archive-version.mjs",
-    "dist:win": "node scripts/archive-version.mjs --check && npm run build && electron-builder --win nsis --publish never && npm run archive:version",
-    "dist:win:replace": "node scripts/archive-version.mjs --check --replace-existing && npm run build && electron-builder --win nsis --publish never && npm run archive:version -- --replace-existing"
+    "dist:win": "node scripts/dist-win.mjs",
+    "dist:win:replace": "node scripts/dist-win.mjs --replace-existing"
   },
   "dependencies": {
     "@openai/codex-sdk": "^0.163.0",

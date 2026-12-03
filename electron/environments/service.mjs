@@ -39,8 +39,8 @@ export function validatePackages(packages, manager) {
 }
 
 export class ProjectEnvironmentService {
-  constructor({ dataRoot, project, experiments = async () => [], notify = async () => {}, emit = () => {}, env = process.env, platform = process.platform, run } = {}) {
-    Object.assign(this, { dataRoot, project, experiments, notify, emit, env, platform });
+  constructor({ dataRoot, environmentRoot = () => join(dataRoot(), "Environments"), project, experiments = async () => [], notify = async () => {}, emit = () => {}, env = process.env, platform = process.platform, run } = {}) {
+    Object.assign(this, { dataRoot, environmentRoot, project, experiments, notify, emit, env, platform });
     this.entries = new Map();
     this.leases = new Map();
     this.discovery = null;
@@ -59,6 +59,7 @@ export class ProjectEnvironmentService {
     if (!isProjectId(projectId)) throw new Error("课题编号无效。");
     return join(this.dataRoot(), "Environments", projectId);
   }
+  defaultPrefix(projectId) { return join(this.environmentRoot(), projectId, "conda"); }
   async entry(projectId) {
     const directory = this.directory(projectId);
     if (!this.entries.has(directory)) {
@@ -143,7 +144,7 @@ export class ProjectEnvironmentService {
     const conda = await this.discover(entry.environment?.condaExecutable || "").catch(() => null);
     const project = await this.project(projectId);
     const experiments = await this.experiments(projectId);
-    return copy({ projectId, projectTitle: project.title, suggestedName: `ar-${project.title}`.slice(0, 50), prefix: join(entry.directory, "conda"), condaExecutable: conda?.executable || "", condaDetected: !!conda,
+    return copy({ projectId, projectTitle: project.title, suggestedName: `ar-${project.title}`.slice(0, 50), prefix: this.defaultPrefix(projectId), condaExecutable: conda?.executable || "", condaDetected: !!conda,
       environment: entry.environment, packages: entry.packages, experiments, history: entry.history, error: entry.error, operation: entry.operation, progress: entry.progress,
       locked: await this.locked(entry), request: entry.requests.find((item) => ["pending", "installing", "failed"].includes(item.status)) || null,
       availableEnvironments: (conda?.envs || []).map((prefix) => ({ prefix, name: basename(prefix), base: normal(prefix) === normal(conda.base) })) });
@@ -204,7 +205,7 @@ export class ProjectEnvironmentService {
       if (entry.environment) throw new Error("课题已绑定环境，不会重复创建；需要更换时请绑定已有环境。");
       const name = String(input.name || "").trim();
       if (!name || name.length > 50 || !/^3\.(?:9|10|11|12|13|14)$/.test(input.pythonVersion)) throw new Error("环境名称或 Python 版本无效。");
-      const target = input.prefix == null ? join(entry.directory, "conda") : String(input.prefix).trim();
+      const target = input.prefix == null ? this.defaultPrefix(projectId) : String(input.prefix).trim();
       if (!isAbsolute(target) || (process.platform === "win32" && parse(target).root.length === 1)) throw new Error("环境保存位置必须是绝对路径。");
       const prefix = resolve(target);
       try { await lstat(prefix); throw new Error("目标目录已经存在。请检查之前创建的环境并使用“绑定已有环境”，不会覆盖或删除该目录。"); } catch (error) { if (error.code !== "ENOENT") throw error; }

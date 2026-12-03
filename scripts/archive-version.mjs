@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { access, cp, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -51,14 +52,14 @@ async function verifyBuild(root, stagingDirectory, version) {
   return { filename: installerName, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), verified };
 }
 
-export async function archiveVersion({ root = projectRoot, replaceExisting = false, checkOnly = false } = {}) {
+export async function archiveVersion({ root = projectRoot, versionsDirectory = join(root, "versions"), replaceExisting = false, checkOnly = false, lockHeld = false } = {}) {
   root = resolve(root);
   const packageJson = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
   const packageLock = JSON.parse(await readFile(join(root, "package-lock.json"), "utf8"));
   const version = packageJson.version;
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error(`Invalid application version: ${version}`);
   if (packageLock.version !== version || packageLock.packages?.[""]?.version !== version) throw new Error("package.json and package-lock.json must use the same application version.");
-  const versionsDirectory = join(root, "versions");
+  versionsDirectory = resolve(versionsDirectory);
   const archiveDirectory = join(versionsDirectory, version);
   const buildDirectory = join(versionsDirectory, ".build");
   const stagingDirectory = join(buildDirectory, "windows");
@@ -67,7 +68,7 @@ export async function archiveVersion({ root = projectRoot, replaceExisting = fal
   if (checkOnly) return { version, stagingDirectory, archiveDirectory };
   await mkdir(buildDirectory, { recursive: true });
   const lockPath = join(buildDirectory, "archive.lock");
-  const lock = await open(lockPath, "wx").catch((error) => {
+  const lock = lockHeld ? null : await open(lockPath, "wx").catch((error) => {
     if (error.code === "EEXIST") throw new Error(`Another archive operation may be active: ${lockPath}`);
     throw error;
   });
@@ -96,7 +97,9 @@ export async function archiveVersion({ root = projectRoot, replaceExisting = fal
       previousArchiveDirectory = join(buildDirectory, `previous-${version}-${archivedAt.replace(/[:.]/g, "-")}`);
       await move(archiveDirectory, previousArchiveDirectory);
     }
-    const metadata = { version, archivedAt, sourceAvailable: true, source: "source/", windowsApplication: "windows/", installer: { ...verification, path: `windows/${verification.filename}` }, ...(previousBuild ? { previousBuild } : {}) };
+    let sourceCommit;
+    try { sourceCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true }).trim(); } catch {}
+    const metadata = { version, archivedAt, sourceAvailable: true, source: "source/", windowsApplication: "windows/", installer: { ...verification, path: `windows/${verification.filename}` }, ...(sourceCommit ? { sourceCommit } : {}), ...(previousBuild ? { previousBuild } : {}) };
     await writeFile(join(temporaryDirectory, "version.json"), `${JSON.stringify(metadata, null, 2)}\n`, "utf8");
     await writeFile(join(temporaryDirectory, "windows", "verification.json"), `${JSON.stringify({ version, installer: join(archiveDirectory, "windows", verification.filename), ...verification }, null, 2)}\n`, "utf8");
     await move(temporaryDirectory, archiveDirectory);
@@ -118,8 +121,10 @@ export async function archiveVersion({ root = projectRoot, replaceExisting = fal
     }
     throw error;
   } finally {
-    await lock.close();
-    await rm(lockPath, { force: true });
+    if (lock) {
+      await lock.close();
+      await rm(lockPath, { force: true });
+    }
   }
 }
 

@@ -482,7 +482,7 @@ test("新建实验会准备工作目录、启动第一轮，并记录 agent 的�
   });
   const lab = await ctx.make();
   try {
-    const snapshot = await lab.create(projectId, { paperId: "paper_001", goal: "复现 Table 2", code: "" });
+    const snapshot = await lab.create(projectId, { paperId: "paper_001", goal: "复现 Table 2", code: "", mode: "free" });
     assert.equal(snapshot.experiment.id, "exp_001");
     assert.equal(snapshot.experiment.title, "ReflexTune 复现");
     assert.equal(snapshot.experiment.agent, "working");

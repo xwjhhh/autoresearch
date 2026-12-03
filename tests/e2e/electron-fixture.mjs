@@ -1,18 +1,14 @@
 import { _electron as electron } from "playwright";
 import { expect, test as base } from "playwright/test";
 import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fixture, prepareIterationFixture } from "../../scripts/iteration-fixture.mjs";
 
 export { expect, fixture };
 
-export async function captureFixture(app, path) {
-  const png = await app.evaluate(async ({ BrowserWindow }) => {
-    const image = await BrowserWindow.getAllWindows()[0].capturePage(undefined, { stayHidden: true, stayAwake: true });
-    return image.toPNG().toString("base64");
-  });
-  if (!png) throw new Error("候选窗口截图为空。");
-  await writeFile(path, Buffer.from(png, "base64"));
+export async function captureFixture(app, path, target) {
+  const file = join(dirname(path), "qa-shots", basename(path));
+  await (target ?? await app.firstWindow()).screenshot({ path: file, animations: "disabled" });
 }
 
 export async function launchFixture(testInfo, { name = "main", preview = false, data, settings, iterationState } = {}) {

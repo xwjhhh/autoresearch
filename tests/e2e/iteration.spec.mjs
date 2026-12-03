@@ -54,7 +54,12 @@ test("待审阅页面按提交展示验证，保留预览和批准入口", async
     base: "a".repeat(40), issueUrl: "https://github.com/example/test/issues/12", prUrl: "https://github.com/example/test/pull/31",
     freeze: { sha, hash: "b".repeat(40), at }, outbox: [],
     messages: [{ role: "agent", at, text: "已调整失败任务卡和单任务重试入口。" }],
-    verifications: [{ id: 1, sha, startedAt: at, result: "success", screenshots: [], steps: [
+    verifications: [{ id: 1, sha, startedAt: at, result: "success", screenshots: [
+      "3\\acceptance-iter-12-current\\qa-shots\\本轮.png",
+      "3/acceptance-iter-4-agent-operations/旧验收.png",
+      "3/e2e-chat/qa-shots/回归.png",
+      "3/e2e-chat/main-profile/chat-attachments/附件.png",
+    ], steps: [
       { name: "单元测试", command: "npm test", durationMs: 13200, exitCode: 0, logFile: "01.log" },
       { name: "构建", command: "npm run build", durationMs: 5100, exitCode: 0, logFile: "02.log" },
       { name: "验收场景测试", command: "playwright test", durationMs: 2200, exitCode: 0, logFile: "03.log" },
@@ -66,6 +71,13 @@ test("待审阅页面按提交展示验证，保留预览和批准入口", async
     await desktop.page.getByRole("button", { name: "应用迭代", exact: true }).click();
     await desktop.page.getByRole("button", { name: "验证", exact: true }).click();
     await expect(desktop.page.getByText("验证 #1", { exact: true })).toBeVisible();
+    await expect(desktop.page.getByRole("region", { name: "本任务验收截图" }).getByRole("button", { name: "截图 · 本轮.png" })).toBeVisible();
+    await expect(desktop.page.getByRole("button", { name: "截图 · 旧验收.png" })).toBeHidden();
+    await desktop.page.getByText("回归测试截图（2）", { exact: true }).click();
+    await expect(desktop.page.getByRole("button", { name: "截图 · 旧验收.png" })).toBeVisible();
+    await expect(desktop.page.getByRole("button", { name: "截图 · 回归.png" })).toBeVisible();
+    await expect(desktop.page.getByText("截图 · 附件.png", { exact: true })).toHaveCount(0);
+    await desktop.page.getByText("回归测试截图（2）", { exact: true }).click();
     await expect(desktop.page.getByRole("button", { name: "批准此提交" })).toBeDisabled();
     await expect(desktop.page.getByRole("button", { name: "自动验证已通过，去预览中试用后再批准" })).toBeVisible();
     await captureFixture(desktop.app, info.outputPath("iteration-review.png"));
