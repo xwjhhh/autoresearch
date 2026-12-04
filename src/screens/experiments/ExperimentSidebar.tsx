@@ -12,7 +12,7 @@ export const verdictLabels: Record<ExperimentVerdict, { label: string; tone: Ton
 };
 
 const runStatus: Record<string, { label: string; tone: Tone }> = {
-  needs_input: { label: "等你作答", tone: "amber" },
+  needs_input: { label: "等你处理", tone: "amber" },
   waiting: { label: "等你批准", tone: "amber" },
   running: { label: "运行中", tone: "blue" },
   idle: { label: "空闲", tone: "gray" },

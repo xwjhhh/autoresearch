@@ -30,7 +30,7 @@ export function sharedWorkRules(shell) {
 - Python 命令由平台指向课题共享环境。缺少包时只能提交申请：node .ar/environment.mjs --manager pip -- 包名；只接受包名和版本约束，不能带 URL、路径或 pip 参数。平台安装计划始终需要研究者批准，后台任务的自动批准设置不影响依赖审批。不要直接运行 pip/conda/uv 安装命令。`;
 }
 
-function shellLabel(platform) {
+export function shellLabel(platform) {
   return platform === "win32"
     ? "Windows PowerShell 5.1（不支持 &&；多步命令用 ; 连接，或者写成脚本；非交互模式下 conda activate 不生效，用 conda run -n 环境名 命令）"
     : "/bin/sh（非交互模式下 conda activate 不生效，用 conda run -n 环境名 命令）";

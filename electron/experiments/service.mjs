@@ -10,8 +10,11 @@ import { describeTiming, isCodexNotice } from "../codex-sessions.mjs";
 import { environmentPrompt, environmentVariables } from "../environments/runtime.mjs";
 import { agentBrief, designedBrief, designedFirstTurnPrompt, executionPolicy, firstTurnPrompt, formatDuration, ideaMarkdown, initialDesignRecord, initialRecord, stagedBrief, userTurnPrompt, wakePrompt } from "./brief.mjs";
 import { applyRecordRequest, emptyRecord, initialStages, renderReproMarkdown, stageById, stageChecks, stageLabel, stagePrompt, stageTurnContext, verifyResult } from "./stages.mjs";
+import { applyLoopRequest, auditGoal, clarifyPrompt, continuationPrompt, goalBrief, goalStageView, initialLoop, loopCommands, loopContext, normalizeLoop, pushRound } from "./loop.mjs";
 import { WorkspaceGit } from "./git.mjs";
 import { findWindowsJobProcesses, windowsJobSnapshot } from "./job-processes.mjs";
+import { windowsJobBatch, windowsJobFile, windowsJobLaunch, windowsJobScript } from "./windows-job.mjs";
+import { closeSync, openSync, writeSync } from "node:fs";
 
 const experimentPattern = /^exp_\d{3,}$/;
 const jobPattern = /^job_\d{3,}$/;
@@ -270,8 +273,12 @@ export class ExperimentLab {
     killTree = defaultKillTree, pollMs = 3000, autoWakeLimit = 8, environments = null,
     jobProcessSnapshot = windowsJobSnapshot, onJobMonitor = () => {},
     loadIdea = null, linkIdea = null, git = new WorkspaceGit({ env }),
+    directJobs = true, monitorPollMs = pollMs * 10,
   }) {
-    Object.assign(this, { projectRoot, loadPaper, runAgent, emit, spawn, nodePath, platform, env, killTree, pollMs, autoWakeLimit, environments, jobProcessSnapshot, onJobMonitor, loadIdea, linkIdea, git });
+    // directJobs：Windows 上新的后台任务直接由 powershell.exe 运行，结束时自己写退出码，不依赖应用进程（见 windows-job.mjs）。
+    // monitorPollMs：看守进程已经不在、靠进程列表核对的任务，多久核对一次（每次要启动 PowerShell 查询全部进程）。
+    Object.assign(this, { projectRoot, loadPaper, runAgent, emit, spawn, nodePath, platform, env, killTree, pollMs, autoWakeLimit, environments, jobProcessSnapshot, onJobMonitor, loadIdea, linkIdea, git, directJobs, monitorPollMs });
+    this.monitorChecks = new Map();
     this.entries = new Map();
     this.timer = null;
     this.polling = null;
@@ -363,7 +370,8 @@ export class ExperimentLab {
           experiment.conversationSchemaVersion = 1;
           syncPrimary(experiment);
         }
-        const repro = experiment.stages ? { ...emptyRecord(), ...(await readJson(join(root, "repro.json"), null) ?? {}) } : null;
+        if (experiment.mode === "goal") experiment.loop = normalizeLoop(experiment.loop);
+        const repro = experiment.stages || experiment.mode === "goal" ? { ...emptyRecord(), ...(await readJson(join(root, "repro.json"), null) ?? {}) } : null;
         const entry = { root, projectId, workspace: join(root, "workspace"), experiment, jobs, repro, conversations: new Map(), writes: Promise.resolve(), lock: Promise.resolve(), suppressWake: false, wakeLimitNoted: false, live: null, liveTimer: null, questionTimer: null, questionPoll: null };
         if (!hadConversations || schemaVersion < 1) await atomicJson(join(root, "experiment.json"), experiment);
         for (const job of jobs.values()) if (!job.conversationId) job.conversationId = experiment.conversations[0].id;
@@ -459,7 +467,13 @@ export class ExperimentLab {
   recordFile(entry) { return this.isDesigned(entry) ? "EXPERIMENT.md" : "REPRO.md"; }
 
   /** 提示词里指代记录的说法：分阶段复现通过 record.mjs 登记，不直接改 REPRO.md。 */
-  recordPrompt(entry) { return this.isStaged(entry) ? ".ar/repro.json（用 node .ar/record.mjs 登记）" : this.recordFile(entry); }
+  recordPrompt(entry) { return this.hasRecord(entry) ? ".ar/repro.json（用 node .ar/record.mjs 登记）" : this.recordFile(entry); }
+
+  /** 目标模式：一个实验 agent 负责整个实验，按研究者确认的目标循环执行，阶段只用于归档。 */
+  isGoal(entry) { return entry.experiment.mode === "goal" && !this.isDesigned(entry); }
+
+  /** 有结构化复现记录（repro.json）的实验：分阶段复现和目标模式。 */
+  hasRecord(entry) { return this.isStaged(entry) || this.isGoal(entry); }
 
   budgetUsage(entry) {
     const jobs = [...entry.jobs.values()].filter((job) => job.origin !== "user" && job.startedAt);
@@ -497,7 +511,11 @@ export class ExperimentLab {
       baselineId: experiment.baselineId ?? null,
       outcome: experiment.outcome?.verdict ?? null,
       ...(experiment.stages ? { stage: this.currentStageInfo(entry) } : {}),
-      status: waiting ? "needs_input" : working || runningJobs ? "running" : pendingJobs ? "waiting" : "idle",
+      ...(this.isGoal(entry) ? { mode: "goal", goal: { status: experiment.loop.status, round: experiment.loop.round, focus: experiment.loop.focus } } : {}),
+      status: waiting || (this.isGoal(entry) && !working && (
+        experiment.loop.status === "blocked" || (experiment.loop.status === "clarifying" && experiment.loop.draftedAt)
+        || (experiment.loop.status === "paused" && this.budgetExceeded(entry))
+      )) ? "needs_input" : working || runningJobs ? "running" : pendingJobs ? "waiting" : "idle",
       pendingJobs,
       runningJobs,
       updatedAt: experiment.updatedAt,
@@ -520,7 +538,7 @@ export class ExperimentLab {
 
   async append(entry, event, { publish = true } = {}) {
     const conversationId = event.conversationId || (event.jobId ? entry.jobs.get(event.jobId)?.conversationId : null) || this.conversation(entry).id;
-    const record = { id: randomUUID(), at: now(), ...event, conversationId };
+    const record = { id: randomUUID(), at: now(), ...(this.isGoal(entry) ? { stage: entry.experiment.loop.focus } : {}), ...event, conversationId };
     const write = entry.writes.then(() => appendFile(join(entry.root, "events.jsonl"), `${JSON.stringify(record)}\n`, "utf8"));
     entry.writes = write.catch(() => {});
     await write;
@@ -617,10 +635,11 @@ export class ExperimentLab {
     await entry.writes;
     syncPrimary(entry.experiment);
     const legacyId = this.conversation(entry).id;
+    const jobs = this.jobList(entry);
     const events = await this.events(entry);
     const normalized = events.map((event) => event.conversationId ? event : { ...event, conversationId: legacyId });
     const live = [...entry.conversations.entries()].find(([, runtime]) => runtime.live);
-    return { experiment: clone(entry.experiment), events: normalized, jobs: this.jobList(entry), record: await this.record(entry), repro: entry.repro ? clone(entry.repro) : null, live: live ? clone(live[1].live) : null, liveConversationId: live?.[0] ?? null };
+    return { experiment: clone(entry.experiment), events: normalized, jobs, record: await this.record(entry), repro: entry.repro ? clone(entry.repro) : null, live: live ? clone(live[1].live) : null, liveConversationId: live?.[0] ?? null };
   }
 
   // ---------- 新建 ----------
@@ -650,26 +669,33 @@ export class ExperimentLab {
     if (paper.pdfPath) await copyFile(paper.pdfPath, join(workspace, "paper", "original.pdf")).catch(() => {});
     if (str(paper.analysisScript, 10)) await writeFile(join(workspace, "paper", "analysis.md"), paper.analysisScript, "utf8");
     // 新的论文复现默认分阶段；mode: "free" 保留原来的单会话方式。
-    const staged = input.mode !== "free";
-    await writeFile(join(workspace, "AGENTS.md"), staged ? stagedBrief({ platform: this.platform }) : agentBrief({ platform: this.platform }), "utf8");
-    if (!staged) await writeFile(join(workspace, "REPRO.md"), initialRecord({ title, goal }), "utf8");
+    // mode: "goal" 是新的目标模式：一个实验 agent 按研究者确认的目标循环执行，七个阶段只用于归档。
+    const goalMode = input.mode === "goal";
+    const staged = !goalMode && input.mode !== "free";
+    await writeFile(join(workspace, "AGENTS.md"), goalMode ? goalBrief({ platform: this.platform }) : staged ? stagedBrief({ platform: this.platform }) : agentBrief({ platform: this.platform }), "utf8");
+    if (!staged && !goalMode) await writeFile(join(workspace, "REPRO.md"), initialRecord({ title, goal }), "utf8");
     await writeFile(join(workspace, ".ar", "run.mjs"), await scriptSource("run-helper.mjs"), "utf8");
-    await Promise.all([this.ensureEnvironmentHelper(workspace), this.ensureQuestionHelper(workspace), ...(staged ? [this.ensureRecordHelper(workspace)] : [])]);
+    await Promise.all([this.ensureEnvironmentHelper(workspace), this.ensureQuestionHelper(workspace), ...(staged || goalMode ? [this.ensureRecordHelper(workspace)] : [])]);
     const createdAt = now();
-    const initialConversation = staged ? Object.assign(newConversation(`1 ${stageById.get("target").title}`), { stageId: "target" }) : newConversation();
+    const initialConversation = goalMode ? newConversation("实验 agent") : staged ? Object.assign(newConversation(`1 ${stageById.get("target").title}`), { stageId: "target" }) : newConversation();
     const stages = staged ? initialStages() : null;
     if (stages) Object.assign(stages.items[0], { status: "active", conversationId: initialConversation.id, startedAt: createdAt });
     const experiment = {
       id, projectId, kind: "reproduction", title, paperId: paper.id, paperTitle: paper.title, goal, code: str(input.code, 1000),
       ...(stages ? { stages } : {}),
+      ...(goalMode ? { mode: "goal", loop: initialLoop() } : {}),
       settings: { network: input.settings?.network !== false, approveJobs: input.settings?.approveJobs === true, continuous: input.settings?.continuous !== false },
       conversations: [initialConversation], conversationSchemaVersion: 1, threadId: null, agent: "idle", activity: "", error: null, notices: [], pendingQuestion: null, pendingContinuation: null, turns: 0, autoWakes: 0, autoWakeStalls: 0, createdAt, updatedAt: createdAt,
     };
     await atomicJson(join(root, "experiment.json"), experiment);
-    if (staged) await atomicJson(join(root, "repro.json"), emptyRecord());
+    if (staged || goalMode) await atomicJson(join(root, "repro.json"), emptyRecord());
     const entry = await this.entry(projectId, id);
     await this.append(entry, { type: "user", conversationId: initialConversation.id, text: goal });
-    if (staged) {
+    if (goalMode) {
+      await this.saveRepro(entry, false);
+      await this.append(entry, { type: "system", conversationId: initialConversation.id, text: "实验 agent 先读论文和代码，把目标问清楚。" });
+      this.startTurn(entry, this.conversation(entry), clarifyPrompt(entry.experiment), [], { trigger: "开始" });
+    } else if (staged) {
       await this.saveRepro(entry, false);
       this.refreshChecks(entry);
       await this.append(entry, { type: "system", conversationId: initialConversation.id, text: `开始${stageLabel("target")}。` });
@@ -839,6 +865,13 @@ export class ExperimentLab {
       const conversation = this.conversation(entry, conversationId);
       const runtime = this.conversationRuntime(entry, conversation);
       if (conversation.pendingQuestion) throw new Error("请先回答弹窗里的问题，再继续对话。");
+      // 目标模式的实验 agent 一直在工作：消息排队，这一轮结束后马上交给它。
+      if (runtime.turn && this.isGoal(entry) && conversation.id === this.conversation(entry).id) {
+        conversation.notices.push({ text: `研究者在你工作时发来消息：\n${message}${localAttachmentPrompt(attachments)}`, wake: true, fromUser: true, images: attachments.filter((file) => file.mediaType).map((file) => file.path) });
+        await this.append(entry, { type: "user", conversationId: conversation.id, text: message, queued: true, ...(attachments.length ? { attachments: attachmentMetadata(attachments) } : {}) });
+        await this.saveExperiment(entry);
+        return clone(entry.experiment);
+      }
       if (runtime.turn) throw new Error("当前会话的 agent 正在工作。可以切换到其他会话继续提问。");
       const { experiment } = entry;
       const notices = conversation.notices.splice(0);
@@ -848,7 +881,7 @@ export class ExperimentLab {
       runtime.wakeLimitNoted = false;
       await this.append(entry, { type: "user", conversationId: conversation.id, text: message, ...(attachments.length ? { attachments: attachmentMetadata(attachments) } : {}) });
       const prompt = userTurnPrompt({ text: message, notices, newThread: !conversation.threadId && conversation.turns > 0, record: this.recordPrompt(entry) });
-      this.startTurn(entry, conversation, prompt + localAttachmentPrompt(attachments), notices, { imagePaths: attachments.filter((file) => file.mediaType).map((file) => file.path) });
+      this.startTurn(entry, conversation, prompt + localAttachmentPrompt(attachments), notices, { imagePaths: attachments.filter((file) => file.mediaType).map((file) => file.path), trigger: "你的消息" });
       return clone(experiment);
     });
   }
@@ -872,6 +905,10 @@ export class ExperimentLab {
     const runtime = this.conversationRuntime(entry, conversation);
     runtime.suppressWake = true;
     conversation.pendingContinuation = null;
+    if (this.isGoal(entry) && conversation.id === this.conversation(entry).id && entry.experiment.loop.status === "active") {
+      Object.assign(entry.experiment.loop, { status: "paused", reason: "你停止了 agent" });
+      await this.saveExperiment(entry);
+    }
     if (conversation.pendingQuestion) {
       const { requestId } = conversation.pendingQuestion;
       conversation.pendingQuestion = null;
@@ -952,24 +989,42 @@ export class ExperimentLab {
           // recover the context from AGENTS.md/EXPERIMENT.md instead.
           newThread: true,
           record: this.recordPrompt(entry),
-        }), [notice], { forceNewThread: true });
+        }), [notice], { forceNewThread: true, trigger: "你回答了问题" });
       }
       return clone(entry.experiment);
     });
   }
 
-  startTurn(entry, conversation, prompt, notices = [], { forceNewThread = false, imagePaths = [] } = {}) {
+  startTurn(entry, conversation, prompt, notices = [], { forceNewThread = false, imagePaths = [], trigger = "" } = {}) {
     if (this.stopping || entry.closed) throw new Error("实验服务已停止，请重新打开实验。");
     const { experiment } = entry;
     const runtime = this.conversationRuntime(entry, conversation);
     const controller = new AbortController();
     runtime.controller = controller;
+    // 目标模式：实验 agent（主会话）的每一轮都记一笔：因为什么开始、做了什么、结果、接下来。
+    const goalTurn = this.isGoal(entry) && conversation.id === this.conversation(entry).id;
+    if (goalTurn) {
+      experiment.loop.round += 1;
+      runtime.turnTrigger = trigger || "你的消息";
+      runtime.turnActions = 0;
+      runtime.loopOutcome = null;
+    }
+    const handoff = goalTurn && conversation.handoff === true;
+    if (handoff) conversation.handoff = false;
     conversation.agent = "working";
     conversation.activity = "正在思考";
     conversation.error = null;
     conversation.turns = (conversation.turns ?? 0) + 1;
     conversation.inFlightNotices = notices;
     let finalMessage = "";
+    // agent 中途说的话：下一步开始时才知道它不是最后一句，这时作为过程消息显示。
+    let pendingNote = "";
+    const flushNote = async () => {
+      if (!pendingNote) return;
+      const text = pendingNote;
+      pendingNote = "";
+      await this.append(entry, { type: "note", conversationId: conversation.id, text });
+    };
     let environmentLease;
     let turnPromise;
     const run = async () => {
@@ -980,10 +1035,11 @@ export class ExperimentLab {
         await this.ensureEnvironmentHelper(entry.workspace);
         await this.ensureQuestionHelper(entry.workspace);
         if (experiment.kind === "designed") await this.ensureConclusionHelper(entry.workspace);
-        if (this.isStaged(entry)) await this.ensureRecordHelper(entry.workspace);
+        if (this.hasRecord(entry)) await this.ensureRecordHelper(entry.workspace);
         await this.environments?.writeWorkspaceInfo(entry.workspace, environmentLease?.environment ?? null);
         await this.serial(entry, () => this.launchPendingJobs(entry));
-        const stageContext = conversation.stageId && this.isStaged(entry) ? `${stageTurnContext(conversation.stageId, this.stageItem(entry, conversation.stageId) ?? {})}\n\n` : "";
+        const stageContext = conversation.stageId && this.isStaged(entry) ? `${stageTurnContext(conversation.stageId, this.stageItem(entry, conversation.stageId) ?? {})}\n\n`
+          : goalTurn ? `${loopContext({ loop: experiment.loop, record: entry.repro, runningJobs: [...entry.jobs.values()].filter((job) => job.status === "running") })}\n\n${handoff ? "（开始新的一部分，平台为你开了新会话以保持上下文精简。先读 AGENTS.md 和 .ar/repro.json 了解进度。）\n\n" : ""}` : "";
         const result = await this.runAgent(`${environmentPrompt(environmentLease?.environment ?? null)}\n\n${executionPolicy(experiment.settings, { platform: this.platform })}\n\n${stageContext}${prompt}`, {
           workingDirectory: entry.workspace,
           imagePaths,
@@ -996,6 +1052,7 @@ export class ExperimentLab {
           onRetry: async ({ attempt, maxAttempts, delayMs, phase }) => {
             controller.signal.throwIfAborted();
             finalMessage = "";
+            pendingNote = "";
             if (runtime.live || runtime.liveTimer) this.setLive(entry, runtime, null);
             const waiting = phase === "waiting";
             const reconnecting = phase === "reconnecting";
@@ -1016,9 +1073,13 @@ export class ExperimentLab {
           },
           onEvent: async (event) => {
             if (event?.type === "item.completed" && event.item?.type === "agent_message") {
-              finalMessage = str(event.item.text, 100_000) || finalMessage;
+              const text = str(event.item.text, 100_000);
+              if (text && text !== pendingNote) await flushNote();
+              if (text) pendingNote = text;
+              finalMessage = text || finalMessage;
               return;
             }
+            if (pendingNote && event?.item && event.item.type !== "reasoning" && (event.type === "item.started" || event.type === "item.completed")) await flushNote();
             await this.handleAgentEvent(entry, event, conversation, runtime);
           },
         });
@@ -1044,6 +1105,7 @@ export class ExperimentLab {
       if (!this.stopping) {
         await this.collectRequests(entry, conversation);
         await this.environments?.collect(experiment.projectId, experiment, entry.workspace);
+        if (goalTurn) await this.finishRound(entry, conversation, runtime, finalMessage);
       }
       conversation.agent = conversation.pendingQuestion ? "waiting" : "idle";
       conversation.activity = conversation.pendingQuestion ? "等待你作答" : "";
@@ -1073,8 +1135,10 @@ export class ExperimentLab {
       }
       if (![...entry.conversations.values()].some((item) => item.turn)) this.stopQuestionPolling(entry);
       queueMicrotask(() => {
-        try { this.maybeWake(entry, conversation); }
-        catch (error) { conversation.error = safeError(error); void this.saveExperiment(entry).catch(() => {}); }
+        try {
+          this.maybeWake(entry, conversation);
+          this.maybeContinue(entry, conversation);
+        } catch (error) { conversation.error = safeError(error); void this.saveExperiment(entry).catch(() => {}); }
       });
     });
     runtime.turn = turnPromise;
@@ -1139,6 +1203,7 @@ export class ExperimentLab {
     if (item.type === "agent_message") {
       return true;
     }
+    if (["command_execution", "file_change", "web_search", "mcp_tool_call"].includes(item.type)) runtime.turnActions = (runtime.turnActions ?? 0) + 1;
     if (item.type === "command_execution") {
       if (runtime.live) this.setLive(entry, runtime, null, conversation.id);
       await this.append(entry, {
@@ -1177,13 +1242,24 @@ export class ExperimentLab {
   maybeWake(entry, conversation = this.conversation(entry)) {
     const runtime = this.conversationRuntime(entry, conversation);
     if (runtime.turn || conversation.pendingQuestion || this.stopping || entry.closed || runtime.suppressWake) return;
+    // 目标模式里暂停、卡住或已完成时，结果留到研究者下一条消息再交给 agent。
+    const fromUser = conversation.notices.some((notice) => notice.wake && notice.fromUser);
+    const goal = this.isGoal(entry) && conversation.id === this.conversation(entry).id ? entry.experiment.loop : null;
+    if (!fromUser && goal && ["paused", "blocked", "complete"].includes(goal.status)) return;
+    if (goal?.status === "active" && !this.canContinueGoal(entry, conversation, { fromUser })) return;
+    // 研究者排队的消息不算自动接续，重置计数。
+    if (fromUser) {
+      conversation.autoWakes = 0;
+      conversation.autoWakeStalls = 0;
+      runtime.wakeLimitNoted = false;
+    }
     if ([...entry.jobs.values()].some((job) => job.status === "running" && job.monitorState && job.conversationId === conversation.id)) return;
     const { experiment } = entry;
     if (!conversation.notices.some((notice) => notice.wake)) return;
     const continuous = experiment.settings.continuous === true;
     const progress = conversation.notices.some((notice) => notice.wake && notice.progress === true);
     const wakeCount = continuous ? (progress ? 0 : conversation.autoWakeStalls ?? 0) : conversation.autoWakes ?? 0;
-    if (wakeCount >= this.autoWakeLimit) {
+    if (goal?.status !== "active" && wakeCount >= this.autoWakeLimit) {
       if (!runtime.wakeLimitNoted) {
         runtime.wakeLimitNoted = true;
         const text = continuous
@@ -1199,7 +1275,132 @@ export class ExperimentLab {
     // 成功结果只重置一次失败计数，不能因 agent 报错后重复投递而无限重置。
     const notices = conversation.notices.splice(0).map((notice) => ({ ...notice, progress: false }));
     void this.append(entry, { type: "system", conversationId: conversation.id, text: "已把结果交给 agent，它会接着做。" }).catch(() => {});
-    this.startTurn(entry, conversation, wakePrompt({ notices, newThread: !conversation.threadId && conversation.turns > 0, record: this.recordPrompt(entry) }), notices);
+    const trigger = notices.some((notice) => notice.fromUser) ? "你的消息" : notices.some((notice) => /后台任务|手动运行的命令/.test(notice.text ?? "")) ? "任务结束" : "平台通知";
+    const imagePaths = notices.flatMap((notice) => Array.isArray(notice.images) ? notice.images : []);
+    this.startTurn(entry, conversation, wakePrompt({ notices, newThread: !conversation.threadId && conversation.turns > 0, record: this.recordPrompt(entry) }), notices, { trigger, imagePaths });
+  }
+
+  // ---------- 目标循环 ----------
+
+  /** 实验 agent 一轮结束：记下这一轮，处理目标、完成申请和卡住的情况。 */
+  async finishRound(entry, conversation, runtime, finalMessage) {
+    const loop = entry.experiment.loop;
+    const outcome = runtime.loopOutcome ?? {};
+    runtime.loopOutcome = null;
+    const firstLine = str(String(finalMessage ?? "").split(/\r?\n/).map((line) => line.replace(/^[#>*\-\s]+/, "").trim()).find(Boolean) ?? "", 160);
+    const did = outcome.round?.did || firstLine || (conversation.error ? `出错：${str(conversation.error, 120)}` : "没有留下说明");
+    const actions = runtime.turnActions ?? 0;
+    pushRound(loop, { n: loop.round, at: now(), trigger: runtime.turnTrigger ?? "", did, result: outcome.round?.result ?? "", next: outcome.round?.next ?? "", focus: loop.focus, actions });
+    if (actions > 0) loop.noProgress = 0;
+    else if (loop.status === "active") loop.noProgress += 1;
+    if (outcome.drafted) await this.append(entry, { type: "system", conversationId: conversation.id, text: "实验 agent 写好了目标，等你确认后开始执行。" });
+    // 换到新的一部分时开新会话：上一部分的结论已经在记录里，避免一个会话越拉越长、频繁压缩。
+    if (outcome.focusChanged && conversation.turns > 1) {
+      conversation.threadId = null;
+      conversation.handoff = true;
+    }
+    if (outcome.blocked && ["active", "clarifying"].includes(loop.status)) {
+      Object.assign(loop, { status: "blocked", reason: `${outcome.blocked.reason}${outcome.blocked.need ? `。需要：${outcome.blocked.need}` : ""}` });
+      await this.append(entry, { type: "system", conversationId: conversation.id, text: `实验 agent 卡住了：${loop.reason}` });
+    }
+    if (outcome.complete && !conversation.error) {
+      if (loop.status !== "active") await this.append(entry, { type: "system", conversationId: conversation.id, text: "目标还没有确认，不能申请完成。" });
+      else {
+        const audit = auditGoal(entry.repro);
+        loop.completion = { summary: outcome.complete, at: now(), ok: audit.ok, missing: audit.missing };
+        if (audit.ok) {
+          Object.assign(loop, { status: "complete", completedAt: now(), reason: "" });
+          await this.append(entry, { type: "system", conversationId: conversation.id, text: `目标核对通过，实验完成。${outcome.complete}` });
+        } else {
+          await this.append(entry, { type: "system", conversationId: conversation.id, text: `实验 agent 申请完成，平台核对没通过：还差 ${audit.missing.join("；")}。会接着做。` });
+        }
+      }
+    }
+    if (outcome.focusChanged || outcome.recordChanged) await this.saveRepro(entry, false);
+    await this.saveExperiment(entry, false);
+  }
+
+  canContinueGoal(entry, conversation, { fromUser = false } = {}) {
+    const loop = entry.experiment.loop;
+    const stop = (status, reason) => {
+      Object.assign(loop, { status, reason });
+      const text = status === "paused" ? `已暂停自动执行：${reason}。` : `自动执行停下了：${reason}。处理后点“继续”。`;
+      void this.append(entry, { type: "system", conversationId: conversation.id, text }).catch(() => {});
+      void this.saveExperiment(entry).catch(() => {});
+      return false;
+    };
+    const budget = this.budgetExceeded(entry);
+    if (budget) return stop("paused", `预算用完（${budget}）`);
+    if (conversation.error) return stop("blocked", `上一轮出错：${str(conversation.error, 300)}`);
+    if (loop.failedJobs >= this.autoWakeLimit) return stop("blocked", `连续 ${this.autoWakeLimit} 次后台任务失败`);
+    if (loop.noProgress >= 2) return stop("blocked", "连续 2 轮没有任何进展（没有新结果、改动或后台任务）");
+    return fromUser || ![...entry.jobs.values()].some((job) => job.conversationId === conversation.id && (job.status === "running" || job.status === "pending"));
+  }
+
+  /** 目标还没达成、实验 agent 空闲、没有在等任务或研究者时，自动开始下一轮。 */
+  maybeContinue(entry, conversation = this.conversation(entry), { trigger = "继续", reason = "" } = {}) {
+    if (!this.isGoal(entry) || conversation.id !== this.conversation(entry).id) return;
+    const loop = entry.experiment.loop;
+    const runtime = this.conversationRuntime(entry, conversation);
+    if (loop.status !== "active" || runtime.turn || conversation.pendingQuestion || runtime.suppressWake || this.stopping || entry.closed) return;
+    // 有结果要交给 agent 时由 maybeWake 处理；有任务在跑或等确认时，等它们。
+    if (conversation.notices.some((notice) => notice.wake)) return;
+    if (!this.canContinueGoal(entry, conversation)) return;
+    const audit = auditGoal(entry.repro);
+    const rejected = loop.completion && !loop.completion.ok && !loop.completion.reported;
+    if (rejected) loop.completion.reported = true;
+    const why = reason || (rejected ? `你上次申请完成，平台核对没通过：还差 ${loop.completion.missing.join("；")}。` : "");
+    this.startTurn(entry, conversation, continuationPrompt({ reason: why, audit }), conversation.notices.splice(0), { trigger });
+  }
+
+  /** 研究者对目标循环的操作：confirm 确认目标；edit 修改目标；pause 暂停；resume 继续。 */
+  async loopAction(projectId, id, action, input = {}) {
+    const entry = await this.entry(projectId, id);
+    if (!this.isGoal(entry)) throw new Error("这个实验不是目标模式。");
+    return this.serial(entry, async () => {
+      const loop = entry.experiment.loop;
+      const conversation = this.conversation(entry);
+      const runtime = this.conversationRuntime(entry, conversation);
+      if (action === "edit") {
+        const objective = str(input?.objective, 1500);
+        const doneWhen = str(input?.doneWhen, 1500);
+        const askWhen = str(input?.askWhen, 1000);
+        if (!objective || !doneWhen) throw new Error("目标和“算完成”都要写。");
+        Object.assign(loop, { objective, doneWhen, askWhen });
+        if (loop.status === "clarifying") loop.draftedAt ??= now();
+        if (loop.status === "complete") Object.assign(loop, { status: "paused", reason: "你修改了目标", completedAt: null, completion: null });
+        conversation.notices.push({ text: `研究者修改了目标。目标：${objective}；算完成：${doneWhen}${askWhen ? `；先问研究者：${askWhen}` : ""}。以新的目标为准。`, wake: false });
+        await this.append(entry, { type: "user", conversationId: conversation.id, text: `修改了目标：${objective}\n算完成：${doneWhen}${askWhen ? `\n先问我：${askWhen}` : ""}` });
+      } else if (action === "confirm") {
+        if (loop.status !== "clarifying") throw new Error("目标已经确认过了。");
+        if (!loop.objective || !loop.doneWhen) throw new Error("还没有写好的目标。可以等实验 agent 起草，也可以点“修改”自己填写。");
+        Object.assign(loop, { status: "active", confirmedAt: now(), reason: "", noProgress: 0 });
+        runtime.suppressWake = false;
+        await this.append(entry, { type: "user", conversationId: conversation.id, text: "确认目标，开始执行。" });
+        await this.saveExperiment(entry);
+        if (!runtime.turn) this.maybeContinue(entry, conversation, { trigger: "你确认了目标", reason: "研究者确认了目标，开始执行。" });
+        return clone(entry.experiment);
+      } else if (action === "pause") {
+        if (!["active", "blocked"].includes(loop.status)) throw new Error("现在没有在自动执行。");
+        Object.assign(loop, { status: "paused", reason: "你暂停了自动执行" });
+        await this.append(entry, { type: "system", conversationId: conversation.id, text: "已暂停自动执行。正在进行的这一轮和后台任务会做完，之后不会开始新的一轮。" });
+      } else if (action === "resume") {
+        if (!["paused", "blocked"].includes(loop.status)) throw new Error("现在不需要继续。");
+        Object.assign(loop, { status: "active", reason: "", noProgress: 0, failedJobs: 0 });
+        conversation.error = null;
+        conversation.autoWakes = 0;
+        conversation.autoWakeStalls = 0;
+        runtime.suppressWake = false;
+        runtime.wakeLimitNoted = false;
+        await this.append(entry, { type: "user", conversationId: conversation.id, text: "继续自动执行。" });
+        await this.saveExperiment(entry);
+        this.maybeWake(entry, conversation);
+        this.maybeContinue(entry, conversation, { trigger: "你点了继续", reason: "研究者让你继续。" });
+        return clone(entry.experiment);
+      } else throw new Error("不支持的操作。");
+      await this.saveExperiment(entry);
+      return clone(entry.experiment);
+    });
   }
 
   // ---------- 分阶段复现 ----------
@@ -1234,7 +1435,7 @@ export class ExperimentLab {
   /** 保存复现记录：实验目录里的 repro.json 是唯一来源，工作目录里的 .ar/repro.json 和 REPRO.md 由它生成。 */
   async saveRepro(entry, publish = true) {
     const snapshot = clone(entry.repro);
-    const markdown = renderReproMarkdown(entry.experiment, snapshot, entry.experiment.stages);
+    const markdown = renderReproMarkdown(entry.experiment, snapshot, this.isGoal(entry) ? goalStageView(snapshot, entry.experiment.loop) : entry.experiment.stages);
     const write = entry.writes.then(async () => {
       await atomicJson(join(entry.root, "repro.json"), snapshot);
       await atomicJson(join(entry.workspace, ".ar", "repro.json"), snapshot);
@@ -1252,16 +1453,29 @@ export class ExperimentLab {
     const problems = [];
     let stageRequest = null;
     let changed = false;
+    const goal = this.isGoal(entry);
+    const runtime = this.conversationRuntime(entry, conversation);
     for (const directory of roots) {
       const files = (await readdir(directory).catch(() => [])).filter((name) => name.endsWith(".json")).sort();
       for (const file of files) {
         const path = join(directory, file);
         const request = await readJson(path, null).catch(() => null);
         await rm(path, { force: true });
-        const outcome = applyRecordRequest(entry.repro, request, { stageId: conversation.stageId ?? null });
+        if (loopCommands.has(request?.command)) {
+          if (!goal) { problems.push(`${request.command} 只在目标模式的实验里可用。`); continue; }
+          const loopOutcome = applyLoopRequest(entry.experiment.loop, entry.repro, request);
+          if (loopOutcome.message) { problems.push(loopOutcome.message); continue; }
+          runtime.loopOutcome = { ...(runtime.loopOutcome ?? {}), ...loopOutcome, focusChanged: Boolean(runtime.loopOutcome?.focusChanged || loopOutcome.focusChanged) };
+          if (loopOutcome.recordChanged) changed = true;
+          if (loopOutcome.recordChanged || loopOutcome.focusChanged || loopOutcome.drafted) runtime.turnActions = (runtime.turnActions ?? 0) + 1;
+          continue;
+        }
+        if (goal && request?.command === "stage") { problems.push("目标模式没有阶段关卡：用 focus、summary 归档，目标达成时用 complete。"); continue; }
+        const outcome = applyRecordRequest(entry.repro, request, { stageId: conversation.stageId ?? (goal ? entry.experiment.loop.focus : null) });
         if (outcome.message) { problems.push(outcome.message); continue; }
         if (outcome.stage) { stageRequest = outcome.stage; continue; }
         changed = true;
+        runtime.turnActions = (runtime.turnActions ?? 0) + 1;
         if (outcome.result) {
           const check = await verifyResult(outcome.result, { workspace: entry.workspace, job: entry.jobs.get(outcome.result.job) });
           Object.assign(outcome.result, check);
@@ -1538,7 +1752,7 @@ export class ExperimentLab {
 
   async saveRecord(projectId, id, text) {
     const entry = await this.entry(projectId, id);
-    if (this.isStaged(entry)) throw new Error("分阶段复现的记录由平台生成，请在对应阶段里添加备注。");
+    if (this.hasRecord(entry)) throw new Error("复现记录由平台生成，请在对话里告诉实验 agent 要改什么。");
     const value = typeof text === "string" ? text.slice(0, 200_000) : "";
     const file = this.recordFile(entry);
     await writeFile(join(entry.workspace, file), value, "utf8");
@@ -1566,7 +1780,7 @@ export class ExperimentLab {
   async collectRequests(entry, conversation = this.conversation(entry)) {
     await this.collectConclusions(entry, conversation);
     let stageRequest = null;
-    if (this.isStaged(entry)) stageRequest = await this.collectRecordRequests(entry, conversation);
+    if (this.hasRecord(entry)) stageRequest = await this.collectRecordRequests(entry, conversation);
     const roots = [join(entry.workspace, ".ar", "conversations", conversation.id, "requests")];
     if (conversation.id === this.conversation(entry).id) roots.push(join(entry.workspace, ".ar", "requests"));
     for (const directory of roots) {
@@ -1606,6 +1820,7 @@ export class ExperimentLab {
     await this.saveJob(entry, job);
     await this.append(entry, { type: "job", conversationId: conversation.id, jobId: id });
     const runtime = this.conversationRuntime(entry, conversation);
+    if (job.origin !== "user") runtime.turnActions = (runtime.turnActions ?? 0) + 1;
     const stageHeld = job.origin !== "user" && this.holdsJobs(entry, conversation);
     const held = stageHeld || !!conflict;
     if (held) { job.needsApproval = true; await this.saveJob(entry, job); }
@@ -1636,7 +1851,8 @@ export class ExperimentLab {
   statusPath(entry, job) { return join(entry.root, "jobs", `${job.id}.status.json`); }
 
   jobProcesses(snapshot, status, job) {
-    return findWindowsJobProcesses(snapshot, { ...status, runnerPid: status.runnerPid ?? job.runnerPid, runnerName: basename(this.nodePath) }, job.recoveredProcesses);
+    const runnerName = job.runner === "direct" || status.runner === "direct" ? "powershell.exe" : basename(this.nodePath);
+    return findWindowsJobProcesses(snapshot, { ...status, runnerPid: status.runnerPid ?? job.runnerPid, runnerName }, job.recoveredProcesses);
   }
 
   jobConflict(entry, job) {
@@ -1685,13 +1901,26 @@ export class ExperimentLab {
       job.status = "running";
       job.startedAt = now();
       job.exitCode = null;
-      child = this.spawn(this.nodePath, [runner, specPath], {
-        cwd: entry.workspace,
-        env: { ...(environmentLease?.env ?? buildJobEnv(this.env)), ELECTRON_RUN_AS_NODE: "1" },
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-      });
+      if (this.platform === "win32" && this.directJobs) {
+        const batchPath = join(entry.root, "jobs", `${job.id}.cmd`);
+        const scriptPath = join(entry.root, "jobs", `${job.id}.ps1`);
+        const commandPath = join(entry.root, "jobs", `${job.id}.command.ps1`);
+        await writeFile(batchPath, windowsJobBatch, "ascii");
+        await writeFile(commandPath, windowsJobFile(spec.command), "utf8");
+        await writeFile(scriptPath, windowsJobFile(windowsJobScript({ commandPath, statusPath: spec.status, startedAt: job.startedAt, cwd: spec.cwd })), "utf8");
+        const launch = windowsJobLaunch(batchPath, scriptPath, spec.log, spec.status);
+        child = this.spawnDirectJob(entry, spec, job, launch, environmentLease?.env ?? buildJobEnv(this.env));
+        job.runner = "direct";
+      } else {
+        child = this.spawn(this.nodePath, [runner, specPath], {
+          cwd: entry.workspace,
+          env: { ...(environmentLease?.env ?? buildJobEnv(this.env)), ELECTRON_RUN_AS_NODE: "1" },
+          detached: true,
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        job.runner = "node";
+      }
     } catch (error) {
       environmentLease?.release();
       Object.assign(job, { status: "failed", finishedAt: now(), exitCode: -1 });
@@ -1713,6 +1942,44 @@ export class ExperimentLab {
     this.ensurePolling();
   }
 
+  /**
+   * Windows：分离启动的 cmd 创建供 PowerShell 使用的控制台，内层 cmd 将标准输出和错误一起追加到日志。
+   * PowerShell 记录退出码。cmd 释放日志后发布完成状态，应用关闭后也能读到结果。
+   */
+  spawnDirectJob(entry, spec, job, launch, env) {
+    const log = openSync(spec.log, "a");
+    try {
+      writeSync(log, `[AutoResearch ${job.startedAt}] 开始：${spec.command}\n[AutoResearch] 工作目录：${spec.cwd}\n\n`);
+    } finally { closeSync(log); }
+    const { ELECTRON_RUN_AS_NODE: _unused, ...childEnv } = env;
+    const child = this.spawn(launch.file, launch.args, {
+      cwd: launch.cwd, detached: true, stdio: "ignore", windowsHide: true, windowsVerbatimArguments: true,
+      env: { ...childEnv, ...launch.env },
+    });
+    child.on?.("exit", (code) => {
+      if (entry.closed || job.status !== "running") return;
+      void this.serial(entry, async () => {
+        if (entry.closed || job.status !== "running") return;
+        const status = await readJson(spec.status, null).catch(() => null);
+        if (entry.closed || status?.state === "finished") return;
+        await atomicJson(spec.status, { state: "finished", exitCode: Number.isInteger(code) && code !== 0 ? code : -1, signal: null, error: "", runnerPid: child.pid ?? null, runner: "direct", startedAt: job.startedAt, finishedAt: now() });
+      }).catch(() => {});
+    });
+    return child;
+  }
+
+  /**
+   * 重启或重装应用会打断的工作：正在进行的 agent 回合，以及由应用进程看守的后台任务（Windows 上旧方式启动的、其他系统上的）。
+   * Windows 上直接由 PowerShell 运行的任务不受影响，不需要等。
+   */
+  async restartBlockers() {
+    const entries = await Promise.all([...this.entries.values()].map((loading) => loading.catch(() => null)));
+    return {
+      turns: entries.some((entry) => [...(entry?.conversations.values() ?? [])].some((runtime) => runtime.turn)),
+      jobs: entries.flatMap((entry) => [...(entry?.jobs.values() ?? [])].filter((job) => job.status === "running" && !(this.platform === "win32" && job.runner === "direct" && !job.monitorState))),
+    };
+  }
+
   async jobAction(projectId, id, jobId, action) {
     if (typeof jobId !== "string" || !jobPattern.test(jobId)) throw new Error("任务编号无效。");
     const entry = await this.entry(projectId, id);
@@ -1720,6 +1987,7 @@ export class ExperimentLab {
       const job = entry.jobs.get(jobId);
       if (!job) throw new Error("任务不存在。");
       const conversation = ensureConversations(entry.experiment).find((item) => item.id === job.conversationId) ?? this.conversation(entry);
+      const goal = this.isGoal(entry) && conversation.id === this.conversation(entry).id;
       if (action === "approve") {
         if (job.status !== "pending") throw new Error("这个任务不在等待确认。");
         await this.launchJob(entry, job);
@@ -1728,8 +1996,8 @@ export class ExperimentLab {
         Object.assign(job, { status: "rejected", finishedAt: now() });
         this.markStageCheck(entry, job, "failed");
         await this.saveJob(entry, job);
-        conversation.notices.push({ text: `研究者决定不运行后台任务 ${job.name}（${job.id}）。`, wake: false });
-        await this.append(entry, { type: "system", conversationId: conversation.id, text: `没有运行后台任务 ${job.name}。agent 会在你下一条消息里看到这个决定。`, jobId: job.id });
+        conversation.notices.push({ text: `研究者决定不运行后台任务 ${job.name}（${job.id}）。`, wake: goal });
+        await this.append(entry, { type: "system", conversationId: conversation.id, text: `没有运行后台任务 ${job.name}。${goal ? "" : "agent 会在你下一条消息里看到这个决定。"}`, jobId: job.id });
         await this.saveExperiment(entry);
       } else if (action === "stop") {
         if (job.status !== "running") throw new Error("这个任务没有在运行。");
@@ -1756,10 +2024,11 @@ export class ExperimentLab {
         await this.saveJob(entry, job);
         entry.environmentLeases?.get(job.id)?.release();
         entry.environmentLeases?.delete(job.id);
-        conversation.notices.push({ text: `研究者停止了后台任务 ${job.name}（${job.id}），它没有正常结束。日志：${job.log}。`, wake: false });
+        conversation.notices.push({ text: `研究者停止了后台任务 ${job.name}（${job.id}），它没有正常结束。日志：${job.log}。`, wake: goal });
         await this.append(entry, { type: "system", conversationId: conversation.id, text: `已停止后台任务 ${job.name}。`, jobId: job.id });
         await this.saveExperiment(entry);
       } else throw new Error("不支持的操作。");
+      if (goal && action !== "approve") setImmediate(() => this.maybeWake(entry, conversation));
       return clone(job);
     });
   }
@@ -1844,6 +2113,12 @@ export class ExperimentLab {
         for (const job of [...entry.jobs.values()]) {
           if (job.status !== "running") continue;
           running += 1;
+          // 已经靠进程列表核对的任务不用每次都查：每次核对要启动 PowerShell 读取全部进程。
+          if (job.monitorState) {
+            const key = `${entry.root}:${job.id}`;
+            if (Date.now() - (this.monitorChecks.get(key) ?? 0) < this.monitorPollMs) continue;
+            this.monitorChecks.set(key, Date.now());
+          }
           await this.serial(entry, () => this.checkJob(entry, job, { snapshot })).catch(() => {});
         }
       }
@@ -1915,20 +2190,26 @@ export class ExperimentLab {
     entry.environmentLeases?.delete(job.id);
     const lost = status.state === "lost";
     if (lost) this.onJobMonitor({ projectId: entry.projectId, experimentId: entry.experiment.id, jobId: job.id, state: "missing-exit-code" });
-    job.exitCode = lost ? null : Number.isInteger(status.exitCode) ? status.exitCode : -1;
-    job.status = lost ? "lost" : job.exitCode === 0 ? "done" : "failed";
-    delete job.monitorState;
-    delete job.recoveredProcesses;
-    job.finishedAt = status.finishedAt ?? now();
-    await this.refreshLastLine(entry, job, false);
-    await this.saveJob(entry, job);
-    const duration = job.startedAt ? formatDuration(Date.parse(job.finishedAt) - Date.parse(job.startedAt)) : "未知";
-    const outcome = lost ? "的执行进程已结束，未收到退出码。请核对日志和结果文件后决定是否重跑" : `结束：退出码 ${job.exitCode}，用时 ${duration}`;
+    const exitCode = lost ? null : Number.isInteger(status.exitCode) ? status.exitCode : -1;
+    const finishedAt = status.finishedAt ?? now();
+    const duration = job.startedAt ? formatDuration(Date.parse(finishedAt) - Date.parse(job.startedAt)) : "未知";
+    const outcome = lost ? "的执行进程已结束，未收到退出码。请核对日志和结果文件后决定是否重跑" : `结束：退出码 ${exitCode}，用时 ${duration}`;
     const label = job.origin === "user" ? `你手动运行的命令（${job.id}）` : `后台任务 ${job.name}`;
     await this.append(entry, { type: "system", conversationId: job.conversationId, text: `${label}${outcome}。`, jobId: job.id });
+    Object.assign(job, { exitCode, finishedAt, status: lost ? "lost" : exitCode === 0 ? "done" : "failed" });
+    delete job.monitorState;
+    delete job.recoveredProcesses;
+    this.monitorChecks.delete(`${entry.root}:${job.id}`);
+    await this.refreshLastLine(entry, job, false);
+    await this.saveJob(entry, job);
     const log = await this.logTail(entry, job, 3000).catch(() => "");
     const who = job.origin === "user" ? `研究者手动运行的命令（${job.id}）` : `后台任务 ${job.name}（${job.id}）`;
     const conversation = ensureConversations(entry.experiment).find((item) => item.id === job.conversationId) ?? this.conversation(entry);
+    const loop = this.isGoal(entry) && conversation.id === this.conversation(entry).id ? entry.experiment.loop : null;
+    if (loop && loop.failedJobs < this.autoWakeLimit) {
+      if (job.status === "failed") loop.failedJobs += 1;
+      if (job.status === "done") loop.failedJobs = 0;
+    }
     const checkStage = this.markStageCheck(entry, job, job.status === "done" ? "passed" : "failed");
     conversation.notices.push({
       // 阶段检查通过时由阶段推进接管，不再为这个结果唤醒 agent。
@@ -1938,7 +2219,10 @@ export class ExperimentLab {
     });
     await this.saveExperiment(entry);
     if (checkStage && job.status === "done") setImmediate(() => void this.evaluateStage(entry, checkStage.id, { notify: true }).catch(() => {}));
-    setImmediate(() => this.maybeWake(entry, conversation));
+    setImmediate(() => {
+      this.maybeWake(entry, conversation);
+      this.maybeContinue(entry, conversation);
+    });
   }
 
   async logTail(entry, job, maxBytes = 3000) {
@@ -2056,6 +2340,80 @@ export class ExperimentLab {
     return walk(entry.workspace, "", 0);
   }
 
+  /** 文件管理器：列出一个文件夹（一层）。根目录不显示平台文件夹 .ar，日志从“快速访问”打开。 */
+  async listDirectory(projectId, id, path = "") {
+    const entry = await this.entry(projectId, id);
+    const root = await realpath(entry.workspace);
+    const directory = path ? await this.resolvePath(projectId, id, path) : root;
+    if (!(await stat(directory)).isDirectory()) throw new Error("这不是文件夹。");
+    const base = relative(root, directory).replaceAll("\\", "/");
+    const items = (await readdir(directory, { withFileTypes: true })).filter((item) => !item.isSymbolicLink() && (base || item.name !== ".ar"));
+    const entries = [];
+    for (const item of items.slice(0, 2000)) {
+      const info = await stat(join(directory, item.name)).catch(() => null);
+      if (!info) continue;
+      entries.push({ name: item.name, path: base ? `${base}/${item.name}` : item.name, kind: info.isDirectory() ? "directory" : "file", size: info.isDirectory() ? 0 : info.size, modifiedAt: info.mtime.toISOString() });
+    }
+    entries.sort((a, b) => a.kind === b.kind ? a.name.localeCompare(b.name, "zh-CN", { numeric: true }) : a.kind === "directory" ? -1 : 1);
+    return { path: base, entries, truncated: items.length > 2000 };
+  }
+
+  /** 文件管理器：预览一个文件的开头（文本、JSON），二进制文件只给大小。 */
+  async previewFile(projectId, id, path) {
+    const target = await this.resolvePath(projectId, id, path);
+    const info = await stat(target);
+    if (!info.isFile()) throw new Error("这不是文件。");
+    const limit = 64 * 1024;
+    const handle = await open(target, "r");
+    let buffer;
+    try {
+      buffer = Buffer.alloc(Math.min(info.size, limit));
+      await handle.read(buffer, 0, buffer.length, 0);
+    } finally { await handle.close(); }
+    const meta = { path: String(path).replaceAll("\\", "/"), size: info.size, modifiedAt: info.mtime.toISOString(), truncated: info.size > limit };
+    if (buffer.includes(0)) return { ...meta, kind: "binary", text: "" };
+    const text = buffer.toString("utf8");
+    if (/\.json$/i.test(target) && !meta.truncated) {
+      try { return { ...meta, kind: "json", text: JSON.stringify(JSON.parse(text), null, 2) }; } catch { /* 不是合法 JSON，按文本显示 */ }
+    }
+    return { ...meta, kind: "text", text };
+  }
+
+  /** 文件管理器里能改的范围：实验工作目录内、平台文件夹 .ar 和论文以外。 */
+  async editablePath(projectId, id, path) {
+    const value = String(path ?? "").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+    const entry = await this.entry(projectId, id);
+    const guard = (path) => {
+      const relativePath = path.replaceAll("\\", "/").toLowerCase();
+      if (!relativePath || relativePath === ".ar" || relativePath.startsWith(".ar/")) throw new Error("平台文件不能在这里修改。");
+      if (["agents.md", "repro.md"].includes(relativePath)) throw new Error("这个文件由平台维护，不能在这里改名或删除。");
+    };
+    guard(relative(entry.workspace, resolve(entry.workspace, value)));
+    const [target, workspace] = await Promise.all([this.resolvePath(projectId, id, value), realpath(entry.workspace)]);
+    guard(relative(workspace, target));
+    return target;
+  }
+
+  async makeDirectory(projectId, id, parent, name) {
+    const folder = str(name, 120);
+    if (!folder || /[\\/:*?"<>|]/.test(folder) || folder === "." || folder === "..") throw new Error("文件夹名字无效。");
+    const base = parent ? await this.resolvePath(projectId, id, parent) : await realpath((await this.entry(projectId, id)).workspace);
+    if (!(await stat(base)).isDirectory()) throw new Error("只能在文件夹里新建。");
+    if (relative(await realpath((await this.entry(projectId, id)).workspace), base).replaceAll("\\", "/").split("/")[0] === ".ar") throw new Error("平台文件夹里不能新建。");
+    await mkdir(join(base, folder));
+    return true;
+  }
+
+  async renamePath(projectId, id, path, name) {
+    const next = str(name, 200);
+    if (!next || /[\\/:*?"<>|]/.test(next) || next === "." || next === "..") throw new Error("名字无效。");
+    const target = await this.editablePath(projectId, id, path);
+    const destination = join(dirname(target), next);
+    if (await lstat(destination).catch(() => null)) throw new Error("已经有同名的文件或文件夹。");
+    await rename(target, destination);
+    return true;
+  }
+
   async resolvePath(projectId, id, path = "") {
     const entry = await this.entry(projectId, id);
     const value = typeof path === "string" ? path : "";
@@ -2117,6 +2475,8 @@ export class ExperimentLab {
         await this.environments?.collect(projectId, entry.experiment, entry.workspace).catch(() => {});
         if ([...entry.jobs.values()].some((job) => job.status === "running")) this.ensurePolling();
         for (const conversation of ensureConversations(entry.experiment)) this.maybeWake(entry, conversation);
+        // 目标模式：关闭前在自动执行的，重新打开后接着做（后台任务还在跑的会等它结束）。
+        this.maybeContinue(entry, this.conversation(entry), { trigger: "应用重新打开" });
         // 上次关闭时一个阶段刚结束、下一个还没开始：接着开始。
         if (this.isStaged(entry)) await this.startNextStage(entry, { announce: false }).catch((error) => this.stageError(entry, error));
       }

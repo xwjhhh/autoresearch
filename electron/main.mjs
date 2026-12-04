@@ -1879,6 +1879,13 @@ function registerHandlers() {
     "experiment:stage": ({ projectId, experimentId, stageId, action, text }) => experiments.stageAction(projectId, experimentId, stageId, action, text),
     "experiment:files": ({ projectId, experimentId }) => experiments.listFiles(projectId, experimentId),
     "experiment:diff": ({ projectId, experimentId }) => experiments.diff(projectId, experimentId),
+    "experiment:loop": ({ projectId, experimentId, action, input }) => experiments.loopAction(projectId, experimentId, action, input),
+    "experiment:dir": ({ projectId, experimentId, path }) => experiments.listDirectory(projectId, experimentId, path ?? ""),
+    "experiment:preview": ({ projectId, experimentId, path }) => experiments.previewFile(projectId, experimentId, path),
+    "experiment:mkdir": ({ projectId, experimentId, parent, name }) => experiments.makeDirectory(projectId, experimentId, parent ?? "", name),
+    "experiment:rename": ({ projectId, experimentId, path, name }) => experiments.renamePath(projectId, experimentId, path, name),
+    // 删除放进回收站，可以找回。
+    "experiment:trash": async ({ projectId, experimentId, path }) => { await shell.trashItem(await experiments.editablePath(projectId, experimentId, path)); return true; },
   })) ipcMain.handle(channel, async (_event, payload) => {
     await loadProject(payload?.projectId);
     return handler(payload ?? {});
@@ -2131,11 +2138,14 @@ if (!app.requestSingleInstanceLock()) {
 /** 启动：打开数据目录、创建各项服务、注册界面接口、恢复实验状态、打开窗口。出错时由调用方写日志并提示。 */
 async function startApplication() {
   await initializeDataRoot();
+  // Windows 上由 PowerShell 直接运行的后台任务不受重启和重装影响，不用等；
+  // 只有正在进行的 agent 回合、论文分析、讨论、环境操作，以及由应用进程看守的后台任务需要等。
   const checkResearchIdle = async () => {
-    const entries = await Promise.all([...experiments.entries.values()].map((entry) => entry.catch(() => null)));
-    if (activePaperAnalyses.size || activePaperAgents.size || paperAgentRuns.size || discussionAgentRuns.size || await environments.hasOperations()
-      || entries.some((entry) => [...(entry?.conversations.values() ?? [])].some((runtime) => runtime.turn)
-        || [...(entry?.jobs.values() ?? [])].some((job) => job.status === "running"))) throw new Error("请等当前研究任务完成后再打开安装程序或重启。");
+    const blockers = await experiments.restartBlockers();
+    if (activePaperAnalyses.size || activePaperAgents.size || paperAgentRuns.size || discussionAgentRuns.size || await environments.hasOperations() || blockers.turns) {
+      throw new Error("请等当前研究任务完成后再打开安装程序或重启。正在运行的后台任务不受影响，不用等它们。");
+    }
+    if (blockers.jobs.length) throw new Error(`还有 ${blockers.jobs.length} 个后台任务由应用进程看守（${blockers.jobs.map((job) => job.name).slice(0, 3).join("、")}），重装会让它们拿不到退出码。请等它们结束后再打开安装程序或重启。`);
   };
   if (!launch.preview) iterations = new AppIterations({
     profile: app.getPath("userData"),

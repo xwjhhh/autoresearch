@@ -130,6 +130,7 @@ const modules = [
       "electron/experiments/git.mjs",
       "electron/experiments/run-helper.mjs",
       "electron/experiments/job-runner.mjs",
+      "electron/experiments/windows-job.mjs",
       "electron/experiments/job-processes.mjs",
       "electron/experiments/question-server.mjs",
       "electron/experiments/conclude-helper.mjs",

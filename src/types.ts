@@ -359,6 +359,44 @@ export interface Experiment {
   conversations: ExperimentConversation[];
   /** 分阶段的论文复现；旧实验和设计实验没有 */
   stages?: ReproStages;
+  /** goal：目标模式，一个实验 agent 按确认的目标循环执行，七个阶段只用于归档 */
+  mode?: "goal";
+  loop?: GoalLoop;
+}
+
+export type GoalLoopStatus = "clarifying" | "active" | "paused" | "blocked" | "complete";
+export type GoalLoopAction = "confirm" | "edit" | "pause" | "resume";
+
+/** 目标模式里实验 agent 的一轮 */
+export interface GoalRound {
+  n: number;
+  at: string;
+  /** 因为什么开始：开始、你确认了目标、任务结束、继续、你的消息…… */
+  trigger: string;
+  did: string;
+  result: string;
+  next: string;
+  focus: ReproStageId;
+  actions: number;
+}
+
+export interface GoalLoop {
+  version: number;
+  status: GoalLoopStatus;
+  objective: string;
+  doneWhen: string;
+  askWhen: string;
+  draftedAt: string | null;
+  confirmedAt: string | null;
+  completedAt: string | null;
+  /** agent 正在做的那一部分（参考阶段），只用于归档 */
+  focus: ReproStageId;
+  round: number;
+  rounds: GoalRound[];
+  noProgress: number;
+  /** 暂停或卡住的原因 */
+  reason: string;
+  completion: { summary: string; at: string; ok: boolean; missing: string[] } | null;
 }
 
 export type ReproStageId = "target" | "code" | "environment" | "data" | "official" | "train" | "report";
@@ -384,7 +422,14 @@ export interface ReproStages {
   items: ReproStageState[];
 }
 
-export interface ReproTarget { id: string; name: string; metric: string; paper: number; paperText: string; where: string; config: string; tolerance: number | null; at: string }
+export interface ReproTarget {
+  id: string; name: string; metric: string; paper: number | null; paperText: string; where: string; config: string; tolerance: number | null; at: string;
+  /** repro：复现论文里的数字；variant：研究者自己的方法，和 baseline 指向的复现目标比 */
+  kind?: "repro" | "variant";
+  method?: string;
+  dataset?: string;
+  baseline?: string | null;
+}
 export interface ReproResult { id: string; target: string; value: number; valueText: string; file: string; key: string; job: string; seeds: number | null; std: number | null; note: string; stage: ReproStageId | null; at: string; verified: boolean; problems: string[] }
 export interface ReproDeviation { id: string; what: string; why: string; impact: string; target: string | null; stage: ReproStageId | null; at: string }
 
@@ -419,7 +464,8 @@ export interface ExperimentConversation {
   updatedAt: string;
 }
 
-export type ExperimentEventType = "user" | "agent" | "system" | "error" | "command" | "file" | "tool" | "job";
+/** note：agent 在一轮中途说的话 */
+export type ExperimentEventType = "user" | "agent" | "note" | "system" | "error" | "command" | "file" | "tool" | "job";
 
 export interface ExperimentEvent {
   attachments?: ChatAttachment[];
@@ -434,6 +480,10 @@ export interface ExperimentEvent {
   changes?: Array<{ path: string; kind: string }>;
   jobId?: string;
   conversationId?: string;
+  /** 目标模式：事件发生时 agent 在做的那一部分 */
+  stage?: ReproStageId;
+  /** agent 工作时研究者发的消息，这一轮结束后才交给它 */
+  queued?: boolean;
 }
 
 export type ExperimentJobStatus = "pending" | "running" | "done" | "failed" | "rejected" | "stopped" | "lost";
@@ -511,6 +561,8 @@ export interface ExperimentSummary {
   stage?: { id: ReproStageId | null; index: number; title: string; status: ReproStageStatus };
   conversationCount?: number;
   activeConversations?: number;
+  mode?: "goal";
+  goal?: { status: GoalLoopStatus; round: number; focus: ReproStageId };
 }
 
 export interface ExperimentSnapshot {
@@ -546,6 +598,29 @@ export interface ExperimentFileNode {
   children?: ExperimentFileNode[];
   /** 目录内容没有列出（太深或是虚拟环境、缓存等大目录） */
   collapsed?: boolean;
+}
+
+export interface ExperimentDirectoryEntry {
+  name: string;
+  path: string;
+  kind: "file" | "directory";
+  size: number;
+  modifiedAt: string;
+}
+
+export interface ExperimentDirectory {
+  path: string;
+  entries: ExperimentDirectoryEntry[];
+  truncated: boolean;
+}
+
+export interface ExperimentFilePreview {
+  path: string;
+  size: number;
+  modifiedAt: string;
+  truncated: boolean;
+  kind: "text" | "json" | "binary";
+  text: string;
 }
 
 export interface WorkspaceSnapshot {
@@ -659,7 +734,7 @@ export interface DesktopBridge {
   listExperiments(projectId: string): Promise<ExperimentSummary[]>;
   getExperiment(projectId: string, experimentId: string): Promise<ExperimentSnapshot>;
   createExperiment(projectId: string, input:
-    | { kind?: "reproduction"; paperId: string; goal: string; code?: string; title?: string; mode?: "staged" | "free"; settings?: Partial<ExperimentSettings> }
+    | { kind?: "reproduction"; paperId: string; goal: string; code?: string; title?: string; mode?: "goal" | "staged" | "free"; settings?: Partial<ExperimentSettings> }
     | { kind: "designed"; ideaId: string; baselineId?: string | null; paperIds?: string[]; goal?: string; title?: string; settings?: Partial<ExperimentSettings> }): Promise<ExperimentSnapshot>;
   createExperimentConversation(projectId: string, experimentId: string, title?: string): Promise<ExperimentConversation>;
   renameExperimentConversation(projectId: string, experimentId: string, conversationId: string, title: string): Promise<ExperimentConversation>;
@@ -682,6 +757,12 @@ export interface DesktopBridge {
   listExperimentFiles(projectId: string, experimentId: string): Promise<ExperimentFileNode[]>;
   readExperimentDiff(projectId: string, experimentId: string): Promise<ExperimentDiff>;
   openExperimentPath(projectId: string, experimentId: string, path?: string): Promise<boolean>;
+  experimentLoopAction(projectId: string, experimentId: string, action: GoalLoopAction, input?: { objective: string; doneWhen: string; askWhen: string }): Promise<Experiment>;
+  listExperimentDirectory(projectId: string, experimentId: string, path?: string): Promise<ExperimentDirectory>;
+  previewExperimentFile(projectId: string, experimentId: string, path: string): Promise<ExperimentFilePreview>;
+  makeExperimentDirectory(projectId: string, experimentId: string, parent: string, name: string): Promise<boolean>;
+  renameExperimentPath(projectId: string, experimentId: string, path: string, name: string): Promise<boolean>;
+  trashExperimentPath(projectId: string, experimentId: string, path: string): Promise<boolean>;
   onExperimentUpdate(callback: (update: ExperimentUpdate) => void): () => void;
   getProjectEnvironment(projectId: string): Promise<import("./screens/project-environment/model").ProjectEnvironmentSnapshot>;
   createProjectEnvironment(projectId: string, input: import("./screens/project-environment/model").EnvironmentCreateInput): Promise<import("./screens/project-environment/model").ProjectEnvironmentSnapshot>;

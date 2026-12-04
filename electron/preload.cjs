@@ -44,6 +44,12 @@ contextBridge.exposeInMainWorld("autoresearch", {
   listExperimentFiles: (projectId, experimentId) => invoke("experiment:files", { projectId, experimentId }),
   readExperimentDiff: (projectId, experimentId) => invoke("experiment:diff", { projectId, experimentId }),
   openExperimentPath: (projectId, experimentId, path) => invoke("experiment:open", { projectId, experimentId, path }),
+  experimentLoopAction: (projectId, experimentId, action, input) => invoke("experiment:loop", { projectId, experimentId, action, input }),
+  listExperimentDirectory: (projectId, experimentId, path) => invoke("experiment:dir", { projectId, experimentId, path }),
+  previewExperimentFile: (projectId, experimentId, path) => invoke("experiment:preview", { projectId, experimentId, path }),
+  makeExperimentDirectory: (projectId, experimentId, parent, name) => invoke("experiment:mkdir", { projectId, experimentId, parent, name }),
+  renameExperimentPath: (projectId, experimentId, path, name) => invoke("experiment:rename", { projectId, experimentId, path, name }),
+  trashExperimentPath: (projectId, experimentId, path) => invoke("experiment:trash", { projectId, experimentId, path }),
   onExperimentUpdate: (callback) => {
     const listener = (_event, update) => callback(update);
     ipcRenderer.on("experiment:update", listener);

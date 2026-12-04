@@ -133,6 +133,7 @@ export function StageHeader({ experiment, conversation, repro, busy, onAction }:
 }
 
 function formatGap(target: ReproTarget, value: number, valueText: string) {
+  if (target.paper == null) return "";
   const digits = Math.min(6, Math.max((valueText.split(".")[1] ?? "").length, (target.paperText.split(".")[1] ?? "").length));
   const gap = value - target.paper;
   return `${gap >= 0 ? "+" : ""}${gap.toFixed(digits)}`;
@@ -152,7 +153,7 @@ export function ReproRecordView({ experiment, repro, onOpen }: { experiment: Exp
           const paper = <td rowSpan={Math.max(1, results.length)}>{target.paperText}{target.tolerance != null && <small>±{target.tolerance}</small>}<small>{target.where}</small></td>;
           if (!results.length) return [<tr key={target.id}>{head}{paper}<td className="exp-muted">未运行</td><td /></tr>];
           return results.map((result, index) => {
-            const within = target.tolerance == null ? null : Math.abs(result.value - target.paper) <= target.tolerance + 1e-9;
+            const within = target.tolerance == null || target.paper == null ? null : Math.abs(result.value - target.paper) <= target.tolerance + 1e-9;
             const tone = !result.verified ? "red" : within === false ? "amber" : "green";
             const label = !result.verified ? "未核实" : within === false ? "超出误差" : within ? "在误差内" : "已核实";
             return <tr key={result.id}>

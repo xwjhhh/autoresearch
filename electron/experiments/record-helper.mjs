@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const usage = `用法：
-  node .ar/record.mjs target --id T1 --name 名字 --metric 指标 --paper 论文值 --where "Table 2, p.6" [--config 配置] [--tolerance 允许误差]
+  node .ar/record.mjs target --id T1 --name 名字 --metric 指标 --paper 论文值 --where "Table 2, p.6" [--kind repro|variant] [--method 方法] [--dataset 数据集] [--baseline T1] [--config 配置] [--tolerance 允许误差]
   node .ar/record.mjs tier --value run|retrain|reimplement --reason 依据
   node .ar/record.mjs code --repo 仓库 --version 标签或提交号 [--note 说明]
   node .ar/record.mjs map --target T1 [--script 脚本] [--config 配置] [--metric-code eval.py:142] [--note 说明]
@@ -14,14 +14,21 @@ const usage = `用法：
   node .ar/record.mjs conclusion --text 结论
   node .ar/record.mjs stage done --summary 摘要 [--check "检查命令"]
   node .ar/record.mjs stage plan --summary 训练计划
-  node .ar/record.mjs stage skip --reason 原因`;
+  node .ar/record.mjs stage skip --reason 原因
+目标模式：
+  node .ar/record.mjs goal --objective 要做成什么 --done 做到什么算完成 [--ask 遇到哪些情况先问研究者]
+  node .ar/record.mjs round --did 这一轮做了什么 [--result 结果] [--next 接下来]
+  node .ar/record.mjs focus --stage target|code|environment|data|official|train|report
+  node .ar/record.mjs summary --stage code --text 这一部分的小结
+  node .ar/record.mjs complete --summary 为什么说目标已经达成
+  node .ar/record.mjs blocked --reason 卡在哪里 [--need 需要研究者提供什么]`;
 const fail = (message) => {
   console.error(message);
   console.error(usage);
   process.exit(2);
 };
 
-const commands = new Set(["target", "tier", "code", "map", "result", "deviation", "conclusion", "stage"]);
+const commands = new Set(["target", "tier", "code", "map", "result", "deviation", "conclusion", "stage", "goal", "round", "focus", "summary", "complete", "blocked"]);
 const argv = process.argv.slice(2);
 const command = argv.shift();
 if (!commands.has(command)) fail(`不认识的命令：${command ?? "（空）"}`);
@@ -39,7 +46,7 @@ for (let index = 0; index < argv.length; index += 1) {
   index += 1;
 }
 const required = {
-  target: ["id", "paper", "where"], tier: ["value"], code: ["repo", "version"], map: ["target"],
+  target: ["id"], tier: ["value"], goal: ["objective", "done"], round: ["did"], focus: ["stage"], summary: ["stage", "text"], complete: ["summary"], blocked: ["reason"], code: ["repo", "version"], map: ["target"],
   result: ["target", "value", "file", "job"], deviation: ["what"], conclusion: ["text"],
 };
 for (const name of required[command] ?? []) if (!args[name]) fail(`缺少 --${name}。`);
@@ -57,4 +64,7 @@ writeFileSync(`${file}.tmp`, `${JSON.stringify({ command, args, submittedAt: new
 renameSync(`${file}.tmp`, file);
 console.log(command === "stage"
   ? "已提交阶段进度。平台会在本轮结束后核对完成条件；现在结束这一轮回复即可。"
-  : "已提交。平台会在本轮结束后核对并写进复现记录（.ar/repro.json）。");
+  : command === "complete" ? "已提交。平台会在本轮结束后核对目标是否达成；现在结束这一轮回复即可。"
+  : command === "goal" ? "已提交目标。结束这一轮，等研究者确认。"
+  : command === "blocked" ? "已提交。结束这一轮，平台会把它交给研究者。"
+  : "已提交。平台会在本轮结束后核对并写进记录（.ar/repro.json）。");

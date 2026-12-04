@@ -123,13 +123,26 @@ export function applyRecordRequest(record, request, { stageId, at = now() } = {}
     case "target": {
       const id = text(args.id, 16);
       if (!/^T\d{1,3}$/.test(id)) return { message: "目标编号要写成 T1、T2 这样的形式。" };
-      const paper = parseNumber(args.paper);
-      if (paper == null) return { message: `目标 ${id} 的论文值 --paper 不是数字。` };
+      // kind：repro 复现论文里的数字；variant 研究者自己的方法，和某个复现目标比。
+      const kind = args.kind === "variant" ? "variant" : "repro";
+      if (args.kind != null && args.kind !== "" && !["repro", "variant"].includes(args.kind)) return { message: `目标 ${id} 的 --kind 只能是 repro 或 variant。` };
+      const baseline = text(args.baseline, 16);
+      const hasPaper = args.paper != null && String(args.paper).trim() !== "";
+      const paper = hasPaper ? parseNumber(args.paper) : null;
+      if (hasPaper && paper == null) return { message: `目标 ${id} 的论文值 --paper 不是数字。` };
       const where = text(args.where, 200);
-      if (!where) return { message: `目标 ${id} 缺少 --where（表号和页码）。` };
+      if (kind === "repro") {
+        if (paper == null) return { message: `目标 ${id} 缺少论文值 --paper。` };
+        if (!where) return { message: `目标 ${id} 缺少 --where（表号和页码）。` };
+      } else if (!baseline || !record.targets.some((item) => item.id === baseline && item.kind !== "variant")) {
+        return { message: `变体 ${id} 要用 --baseline 指向一个已登记的复现目标（如 T1）。` };
+      }
       const tolerance = args.tolerance == null || args.tolerance === "" ? null : parseNumber(args.tolerance);
       if (args.tolerance != null && args.tolerance !== "" && (tolerance == null || tolerance < 0)) return { message: `目标 ${id} 的允许误差 --tolerance 不是非负数。` };
-      const target = { id, name: text(args.name, 120) || id, metric: text(args.metric, 80), paper, paperText: String(args.paper).trim(), where, config: text(args.config, 600), tolerance, at };
+      const target = {
+        id, kind, name: text(args.name, 120) || id, metric: text(args.metric, 80), method: text(args.method, 160), dataset: text(args.dataset, 160),
+        baseline: kind === "variant" ? baseline : null, paper, paperText: hasPaper ? String(args.paper).trim() : "", where, config: text(args.config, 600), tolerance, at,
+      };
       const index = record.targets.findIndex((item) => item.id === id);
       if (index >= 0) record.targets[index] = target; else record.targets.push(target);
       return {};
@@ -338,7 +351,7 @@ export function stageTurnContext(stageId, state) {
 const statusText = { pending: "未开始", active: "进行中", review: "等你确认", done: "已完成", skipped: "已跳过" };
 const cell = (value) => String(value ?? "").replace(/\|/g, "\\|").replace(/\n/g, " ");
 const formatGap = (target, result) => {
-  if (!target) return "";
+  if (!target || target.paper == null) return "";
   const gap = result.value - target.paper;
   const digits = Math.max(decimals(result.valueText), decimals(target.paperText));
   return `${gap >= 0 ? "+" : ""}${gap.toFixed(Math.min(digits, 6))}`;
@@ -353,14 +366,17 @@ export function renderReproMarkdown(experiment, record, stages) {
     lines.push("| 目标 | 论文 | 复现 | 差距 | 状态 | 来源 |", "| --- | --- | --- | --- | --- | --- |");
     for (const target of record.targets) {
       const results = record.results.filter((item) => item.target === target.id);
-      const head = `${target.id} ${target.name}${target.metric ? `（${target.metric}）` : ""}`;
-      const paper = `${target.paperText}（${target.where}）${target.tolerance != null ? ` ±${target.tolerance}` : ""}`;
+      const head = `${target.id} ${[target.method, target.dataset].filter(Boolean).join(" × ")}${target.method || target.dataset ? " · " : ""}${target.name}${target.metric ? `（${target.metric}）` : ""}`;
+      const baseline = target.kind === "variant" ? [...record.results].reverse().find((item) => item.target === target.baseline && item.verified) : null;
+      const paper = target.kind === "variant"
+        ? `对照 ${target.baseline}${baseline ? ` = ${baseline.valueText}` : "（还没有结果）"}`
+        : `${target.paperText}（${target.where}）${target.tolerance != null ? ` ±${target.tolerance}` : ""}`;
       if (!results.length) lines.push(`| ${cell(head)} | ${cell(paper)} | 未运行 |  |  |  |`);
       for (const result of results) {
         const within = inTolerance(target, result.value);
-        const status = !result.verified ? "未核实" : within === true ? "在误差内" : within === false ? "超出误差" : "已核实";
+        const status = !result.verified ? "未核实" : target.kind === "variant" ? (baseline ? (result.value >= baseline.value ? "高于对照" : "低于对照") : "已核实") : within === true ? "在误差内" : within === false ? "超出误差" : "已核实";
         const value = `${result.valueText}${result.std != null ? ` ± ${result.std}` : ""}${result.seeds ? `（${result.seeds} 个种子）` : ""}`;
-        lines.push(`| ${cell(head)} | ${cell(paper)} | ${cell(value)} | ${formatGap(target, result)} | ${status} | ${cell(`${stageById.get(result.stage)?.title ?? ""} · ${result.job} · ${result.file}`)} |`);
+        lines.push(`| ${cell(head)} | ${cell(paper)} | ${cell(value)} | ${target.kind === "variant" ? (baseline ? formatGap({ paper: baseline.value, paperText: baseline.valueText }, result) : "") : formatGap(target, result)} | ${status} | ${cell(`${stageById.get(result.stage)?.title ?? ""} · ${result.job} · ${result.file}`)} |`);
       }
     }
     lines.push("");
