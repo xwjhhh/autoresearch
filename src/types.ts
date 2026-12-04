@@ -173,12 +173,14 @@ export interface Message {
   workspace?: DiscussionTurnChanges;
   /** 这一轮被停止或出错 */
   failed?: boolean;
+  /** 研究讨论：这一轮的耗时说明（准备、模型首次响应、总计） */
+  timing?: string;
 }
 
 /** Codex 做的一步：搜索网页、运行命令、改动文件、调用工具。 */
 export interface AgentActivityStep {
   id: string;
-  kind: "search" | "command" | "file" | "tool" | "question" | "error";
+  kind: "search" | "command" | "file" | "tool" | "question" | "error" | "notice";
   text: string;
   done: boolean;
   failed?: boolean;
@@ -443,6 +445,7 @@ export interface ExperimentJob {
   cwd: string;
   note: string;
   status: ExperimentJobStatus;
+  monitorState?: "detached" | "unknown";
   requestedAt: string;
   startedAt?: string;
   finishedAt?: string;

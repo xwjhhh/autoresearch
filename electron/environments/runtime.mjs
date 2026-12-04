@@ -29,7 +29,7 @@ export function environmentVariables(source, environment, platform = process.pla
 export function environmentPrompt(environment) {
   return [
     "[平台课题环境约束：优先于旧版 AGENTS.md 中关于新建 .venv 的建议]",
-    environment ? `本课题唯一共享 Conda 环境：${environment.name}。prefix=${JSON.stringify(environment.prefix)}；Python ${environment.pythonVersion}。`
+    environment ? `本课题绑定的 Conda 环境：${environment.name}。prefix=${JSON.stringify(environment.prefix)}；Python ${environment.pythonVersion}。同一路径可以供多个课题使用，依赖变更会影响所有绑定的课题。`
       : "本课题尚未绑定 Conda 环境。可以阅读代码和论文；运行 Python 前请研究者到“运行环境”创建或绑定。",
     environment ? `Python 已加入 PATH；可直接使用 python。需要 Conda 激活脚本时用 ${JSON.stringify(environment.condaExecutable)} run --no-capture-output --prefix ${JSON.stringify(environment.prefix)} <命令>。` : "",
     "不要创建 .venv、venv、新 Conda 环境，不要使用 base、其他实验环境或 python -m venv。不要直接 pip/conda/uv 安装、升级、卸载共享依赖。",

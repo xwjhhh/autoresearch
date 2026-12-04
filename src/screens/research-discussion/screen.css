@@ -116,3 +116,4 @@
 .ds-input-row textarea:focus { border-color: #8bb7a1; outline: 0; box-shadow: 0 0 0 2px rgba(35, 121, 99, .09); }
 .ds-send { width: 38px; height: 38px; padding: 0; }
 .ds-hint { padding-top: 4px; padding-bottom: 10px; margin-top: 0; margin-bottom: 0; font-size: 10px; }
+.ds-timing { margin-left: auto; color: #7c8988; font-size: 10px; white-space: nowrap; }

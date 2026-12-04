@@ -243,8 +243,8 @@ test("Codex mode uses CC Switch routing over HTTP, then the Codex CLI, then fail
   assert.equal(fetchImpl.calls[0].url, "http://127.0.0.1:15721/v1/responses");
 
   let cliCalls = 0;
-  const cli = makeService(root, { codexStatus: { ccswitch: { model: "gpt-5" }, codexSdk: { cliAvailable: true, authAvailable: true }, runtime: null }, runCodexOnce: async () => { cliCalls += 1; return { content: "经由 CLI" }; } });
-  assert.deepEqual(await cli.complete([{ role: "user", content: "q" }]), { content: "经由 CLI", source: "Codex CLI · gpt-5" });
+  const cli = makeService(root, { codexStatus: { ccswitch: { model: "gpt-5" }, codexSdk: { cliAvailable: true, authAvailable: true }, runtime: null }, runCodexOnce: async () => { cliCalls += 1; return { content: "经由 CLI", runtime: "codex-sdk" }; } });
+  assert.deepEqual(await cli.complete([{ role: "user", content: "q" }]), { content: "经由 CLI", source: "codex-sdk · Codex CLI · gpt-5" });
   assert.equal(cliCalls, 1);
 
   const loggedOut = makeService(root, { codexStatus: { ccswitch: {}, codexSdk: { cliAvailable: true, configAvailable: false, authAvailable: false }, runtime: null } });

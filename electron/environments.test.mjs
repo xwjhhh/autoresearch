@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -312,7 +312,7 @@ test("UTF-8 defaults apply without a Conda binding and normalize case without mu
   assert.equal(source.pythonioencoding, "gbk");
 });
 
-test("creates one mocked Conda prefix per project and rejects cross-project sharing", async () => {
+test("两个课题可通过不同目录写法绑定同一 Conda 环境，并同时运行", async () => {
   const root = await mkdtemp(join(tmpdir(), "autoresearch-project-env-"));
   const projectId = randomUUID();
   const secondProjectId = randomUUID();
@@ -356,12 +356,78 @@ test("creates one mocked Conda prefix per project and rejects cross-project shar
     assert.deepEqual(result.packages.map((item) => item.name), ["pip", "python"]);
     assert.equal(calls.filter((call) => call.args[0] === "create").length, 1);
     assert.equal(JSON.parse(await readFile(join(root, "Environments", projectId, "environment.json"), "utf8")).environment.prefix, prefix);
+    const alias = join(root, "shared-alias");
+    await symlink(prefix, alias, "junction");
+    const firstLease = await service.acquire(projectId);
+    try {
+      const shared = await service.bind(secondProjectId, { name: "shared", prefix: alias, condaExecutable });
+      assert.equal(shared.environment.prefix, prefix);
+      assert.equal(shared.locked, true);
+      assert.equal(shared.bindingLocked, false);
+      const secondLease = await service.acquire(secondProjectId);
+      try {
+        assert.equal(secondLease.env.CONDA_PREFIX, firstLease.env.CONDA_PREFIX);
+      } finally { secondLease.release(); }
+    } finally { firstLease.release(); }
+    const reopened = new ProjectEnvironmentService({ dataRoot: () => root, project: async () => ({ title: "RSI" }), env: { PATH: "" }, platform: "win32", run });
+    assert.equal((await reopened.get(secondProjectId)).environment.prefix, prefix);
+    assert.equal((await reopened.get(projectId)).environment.name, "ar-rsi");
     await assert.rejects(service.create(projectId, { name: "second", pythonVersion: "3.11", condaExecutable }), /课题已绑定环境/);
-    await assert.rejects(service.bind(secondProjectId, { name: "shared", prefix, condaExecutable }), /已绑定另一个课题/);
     assert.equal(calls.filter((call) => call.args[0] === "create").length, 1);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("共用环境的课题互斥安装与运行，安装后同步清单并作废旧计划", async () => {
+  const ctx = await updateFixture();
+  try {
+    const secondProjectId = randomUUID(), secondRequestId = randomUUID();
+    const original = await ctx.service.get(ctx.projectId);
+    await ctx.service.bind(secondProjectId, { name: "共享环境", prefix: ctx.prefix, condaExecutable: original.environment.condaExecutable });
+    const secondWorkspace = join(ctx.root, "second-workspace");
+    const requests = join(secondWorkspace, ".ar", "environment-requests");
+    await mkdir(requests, { recursive: true });
+    await writeFile(join(requests, `${secondRequestId}.json`), JSON.stringify({ manager: "pip", packages: ["skillopt==0.2.0"] }));
+    await ctx.service.collect(secondProjectId, { id: "exp_001", title: "第二个实验" }, secondWorkspace);
+    const firstPlan = (await ctx.service.prepare(ctx.projectId, ctx.requestId)).request.plan;
+    await ctx.service.prepare(secondProjectId, secondRequestId);
+
+    const lease = await ctx.service.acquire(secondProjectId);
+    try {
+      await assert.rejects(ctx.service.approve(ctx.projectId, ctx.requestId, firstPlan.fingerprint), /正在使用这个环境/);
+      assert.equal(ctx.installs, 0);
+    } finally { lease.release(); }
+
+    ctx.onCheck = async () => {
+      await assert.rejects(ctx.service.acquire(secondProjectId), /环境正在检查或变更/);
+      await assert.rejects(ctx.service.prepare(secondProjectId, secondRequestId), /另一个课题检查或变更/);
+    };
+    await ctx.service.approve(ctx.projectId, ctx.requestId, firstPlan.fingerprint);
+    const peer = await ctx.service.get(secondProjectId);
+    assert.equal(peer.environment.revision, 2);
+    assert.equal(peer.packages.find((item) => item.name === "skillopt").version, "0.2.0");
+    assert.equal(peer.request.plan, undefined);
+    assert.equal(peer.error, "");
+    assert.equal((await ctx.service.prepare(secondProjectId, secondRequestId)).request.plan.changes.length, 0);
+    assert.equal(ctx.installs, 1);
+  } finally { await ctx.cleanup(); }
+});
+
+test("重启后仍能检测共用环境的其他课题终端", async () => {
+  const ctx = await updateFixture();
+  try {
+    const secondProjectId = randomUUID();
+    const original = await ctx.service.get(ctx.projectId);
+    await ctx.service.bind(secondProjectId, { name: "共享环境", prefix: ctx.prefix, condaExecutable: original.environment.condaExecutable });
+    const plan = (await ctx.service.prepare(ctx.projectId, ctx.requestId)).request.plan;
+    await ctx.service.trackTerminal(secondProjectId, process.pid);
+
+    const reopened = new ProjectEnvironmentService(ctx.options);
+    assert.equal((await reopened.get(ctx.projectId)).locked, true);
+    await assert.rejects(reopened.approve(ctx.projectId, ctx.requestId, plan.fingerprint), /正在使用这个环境/);
+    assert.equal(ctx.installs, 0);
+  } finally { await ctx.cleanup(); }
 });
 
 test("创建环境时拒绝相对路径、空白路径和已存在的目录", async (context) => {

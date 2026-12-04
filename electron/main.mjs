@@ -10,7 +10,9 @@ import { resolveDefaultDataRoot, resolveDefaultEnvironmentRoot } from "./data-pa
 import { discoverProjectDirectories, isProjectId, projectDirectoryName, renameProjectDirectory } from "./project-directories.mjs";
 import { importIntoProject, listProjectFiles, resolveProjectEntry } from "./project-files.mjs";
 import { getCodexSdkStatus, runCodexSdk } from "./codex-sdk.mjs";
-import { resolveAppServer, runCodexAppServer } from "./codex-app-server.mjs";
+import { runCodexAppServer } from "./codex-app-server.mjs";
+import { AgentRuntimes, ScriptedRuntime, createCodexAppServerRuntime, createCodexSdkRuntime, runtimeId } from "./agent-runtime/index.mjs";
+import { CodexSessionPool, describeTiming } from "./codex-sessions.mjs";
 import { searchChunks, termsFor } from "./retrieval.mjs";
 import { isCcswitchHealthy, readCodexProviderRuntimeConfig } from "./codex-config.mjs";
 import { LlmService } from "./llm/service.mjs";
@@ -129,23 +131,38 @@ function emitPaperAgentState(projectId, paperId) {
 }
 /** 正在运行的研究讨论 Codex：每个讨论同时只跑一轮，可停止、可回答问题，进展推给界面。 */
 const discussionAgentRuns = new Map();
-async function runResearchAgent(scope, prompt, options) {
-  const summary = {
-    scope, runtime: "sdk", model: options.model ?? "跟随 Codex 配置",
-    effort: options.reasoningEffort ?? "默认", sandbox: options.sandboxMode, resumed: Boolean(options.threadId),
-  };
-  appLog.info("agent.turn-start", summary);
-  const started = Date.now();
-  try {
-    const result = await runCodexSdk(prompt, options);
-    appLog.info("agent.turn-end", { ...summary, ms: Date.now() - started });
-    return result;
-  } catch (error) {
-    const stopped = Boolean(options.signal?.aborted);
-    appLog[stopped ? "info" : "warn"]("agent.turn-failed", { ...summary, ms: Date.now() - started, stopped, errorName: error?.name, errorCode: error?.code });
-    throw error;
-  }
+
+// Agent 运行时：上层（实验、研究讨论、论文 Codex、答疑、单次分析）只通过 agentRuntimes.runTurn 跑 agent，
+// 不直接调用 Codex。现在登记了两个 Codex 实现：App Server（每个对话一个常驻进程，优先）和 SDK（每轮启动 codex exec，后备）。
+// AUTORESEARCH_AGENT_RUNTIME 可以指定优先的运行时：codex-app-server、codex-sdk（旧写法 sdk）；开发版还可以用 scripted（不调用模型）。
+// 接口说明见 electron/agent-runtime/contract.mjs。
+const codexSessions = new CodexSessionPool();
+const agentRuntimes = new AgentRuntimes({
+  preference: process.env.AUTORESEARCH_AGENT_RUNTIME,
+  // 每一轮的概要写进日志：运行时、模型、思考强度、权限、耗时、错误。不记录对话内容。
+  hooks: {
+    onStart: (summary) => appLog.info("agent.turn-start", logSummary(summary)),
+    onEnd: (summary, result, ms) => appLog.info("agent.turn-end", { ...logSummary(summary), ms, ...(result.timing ? { timing: result.timing } : {}) }),
+    onError: (summary, error, ms, stopped) => appLog[stopped ? "info" : "warn"]("agent.turn-failed", { ...logSummary(summary), ms, stopped, errorName: error?.name, errorCode: error?.code }),
+  },
+});
+agentRuntimes.register(createCodexAppServerRuntime({ pool: codexSessions, codexHome }));
+agentRuntimes.register(createCodexSdkRuntime({ codexHome }));
+if (!app.isPackaged && runtimeId(process.env.AUTORESEARCH_AGENT_RUNTIME) === "scripted") agentRuntimes.register(new ScriptedRuntime());
+// 日志里不写完整的实验路径。
+const logSummary = (summary) => ({ ...summary, session: summary.session ? String(summary.session).replace(/^(experiment:).*[\\/]([^\\/]+[\\/]workspace):/, "$1…$2:") : null });
+
+/** 当前的 Agent 模型设置：应用里选的服务商和模型，加上设置里的思考强度。 */
+async function agentModel() {
+  const [provider, settings] = await Promise.all([llmService.agentRuntime(), currentSettings()]);
+  return { name: provider.model, reasoningEffort: settings.reasoningEffort, provider };
 }
+
+/** 在常驻会话里收到的 Codex 提示同时记进日志。 */
+const noticeLogger = (session, onNotice) => (text) => {
+  appLog.info("agent.notice", { session: logSummary({ session }).session, text });
+  return onNotice?.(text);
+};
 const discussionKey = (projectId, discussionId) => `${projectId}:${discussionId}`;
 
 function discussionAgentState(projectId, discussionId) {
@@ -477,6 +494,7 @@ async function recoverInterruptedAnalyses(projectId, file, project) {
 
 async function setDataRoot(path) {
   await experiments.stopAll();
+  await agentRuntimes.closeAll();
   environments.reset();
   dataRoot = resolve(cleanString(path, 1000, "数据目录"));
   projectsRoot = join(dataRoot, "Projects");
@@ -686,9 +704,17 @@ async function runCodexOnce(messages, options = {}) {
       localAttachmentPrompt(files),
     ].join("\n\n");
     const { signal, reasoningEffort, maxAttempts, timeoutMs } = options;
-    const result = await runCodexSdk(prompt, { codexHome, workingDirectory, signal, reasoningEffort, imagePaths: files.filter((file) => file.mediaType).map((file) => file.path), ...(maxAttempts ? { maxAttempts } : {}), ...(timeoutMs ? { timeoutMs } : {}) });
+    // 一次性调用：只读、不联网、不搜索。没有副作用，上游出错时整轮重试（最多 6 次）；
+    // 整轮重试目前只有 SDK 运行时支持，所以固定用它，行为与以前一致。
+    const result = await agentRuntimes.runTurn({
+      runtime: "codex-sdk",
+      prompt, workingDirectory, images: files.filter((file) => file.mediaType).map((file) => file.path), signal,
+      model: { reasoningEffort },
+      permissions: { files: "read-only", network: false, webSearch: "off" },
+      limits: { timeoutMs: timeoutMs ?? 600_000, maxAttempts: maxAttempts ?? 6 },
+    }, { onNotice: noticeLogger(null) });
     if (!result.finalResponse.trim()) throw new Error("Codex CLI 没有返回可读文本。");
-    return { content: result.finalResponse.trim() };
+    return { content: result.finalResponse.trim(), runtime: result.runtime };
   } finally {
     if (workingDirectory) await rm(workingDirectory, { recursive: true, force: true }).catch(() => {});
   }
@@ -1322,7 +1348,7 @@ async function sendMessage({ projectId, discussionId, content, attachmentIds, pa
       startedAt: run.startedAt,
       request: { messages: [{ role: "user", content: prompt }] },
       rawResponse: "",
-      source: `Codex SDK · ${agent.label}`,
+      source: `Agent · ${agent.label}`,
       error: "",
     };
     await writeAiCallLog(projectRoot, scopeId, callId, callLog);
@@ -1333,26 +1359,24 @@ async function sendMessage({ projectId, discussionId, content, attachmentIds, pa
       runAsNode: !process.env.AUTORESEARCH_NODE_PATH && Boolean(process.versions.electron),
     });
     channel.start();
-    const result = await runResearchAgent("discussion", prompt + localAttachmentPrompt(attachments), {
-      codexHome,
+    const sessionKey = `discussion:${projectId}:${id}`;
+    const result = await agentRuntimes.runTurn({
+      prompt: prompt + localAttachmentPrompt(attachments),
       workingDirectory: workspace.directory,
-      imagePaths: attachments.filter((item) => item.mediaType).map((item) => item.path),
-      threadId: existing.agentThreadId,
-      signal: controller.signal,
-      reasoningEffort: settings.reasoningEffort,
+      images: attachments.filter((item) => item.mediaType).map((item) => item.path),
+      session: { key: sessionKey, threadId: existing.agentThreadId },
+      model: { name: agent.model, reasoningEffort: settings.reasoningEffort, provider: agent },
       // 只有讨论工作区可写；论文、分析稿和课题里的其他文件只读。
-      sandboxMode: "workspace-write",
-      approvalPolicy: "never",
-      networkAccessEnabled: true,
-      webSearchMode: "live",
-      enableMcpServers: true,
-      mcpServers: { autoresearch_questions: questionServer },
-      model: agent.model,
-      configOverrides: agent.configOverrides,
-      extraEnv: agent.env,
-      timeoutMs: 45 * 60_000,
-      maxAttempts: 1,
-      maxRecoveryAttempts: 5,
+      permissions: { files: "workspace", network: true, webSearch: "live" },
+      tools: { mcpServers: { autoresearch_questions: questionServer }, userMcpServers: true },
+      limits: { timeoutMs: 45 * 60_000, maxAttempts: 1, maxRecoveryAttempts: 5 },
+      signal: controller.signal,
+    }, {
+      onRuntime: (runtime) => { callLog.source = `${runtime} · ${agent.label}`; },
+      onNotice: noticeLogger(sessionKey, (text) => {
+        run.activity = recordActivity(run.activity, { id: `notice-${randomUUID()}`, kind: "notice", text: `Codex 提示：${text.split("\n")[0].slice(0, 200)}`, done: true });
+        emitDiscussionAgentState(projectId, id);
+      }),
       onThread: (threadId) => store.setThread(projectId, id, threadId),
       onEvent: (event) => {
         const step = activityFromEvent(event);
@@ -1361,7 +1385,7 @@ async function sendMessage({ projectId, discussionId, content, attachmentIds, pa
         emitDiscussionAgentState(projectId, id);
       },
     });
-    const exchange = await finish({ content: result.finalResponse });
+    const exchange = await finish({ content: result.finalResponse, ...(result.timing ? { timing: describeTiming(result.timing) } : {}) });
     await writeAiCallLog(projectRoot, scopeId, callId, { ...callLog, status: "complete", rawResponse: result.finalResponse, finishedAt: new Date().toISOString() });
     return { answer: result.finalResponse, sources, ...exchange, papers: project.papers };
   } catch (error) {
@@ -1508,47 +1532,41 @@ async function sendPaperAgentMessage({ projectId, paperId, content, attachmentId
       startedAt,
       request: { messages: [{ role: "user", content: prompt }] },
       rawResponse: "",
-      source: "Codex SDK",
+      source: "Agent",
       error: "",
     };
     await writeAiCallLog(projectRoot, safePaperId, callId, callLog);
 
     const settings = await currentSettings();
     const agent = await llmService.agentRuntime();
-    callLog.source = `Codex SDK · ${agent.label}`;
+    callLog.source = `Agent · ${agent.label}`;
     const questionServer = await channel.prepare({
       serverSource: await readFile(new URL("./experiments/question-server.mjs", import.meta.url), "utf8"),
       nodePath: process.env.AUTORESEARCH_NODE_PATH || process.execPath,
       runAsNode: !process.env.AUTORESEARCH_NODE_PATH && Boolean(process.versions.electron),
     });
     channel.start();
-    const result = await runResearchAgent("paper", prompt + localAttachmentPrompt(attachments), {
-      codexHome,
+    const sessionKey = `paper:${projectId}:${safePaperId}`;
+    const result = await agentRuntimes.runTurn({
+      prompt: prompt + localAttachmentPrompt(attachments),
       workingDirectory: dataRoot,
-      imagePaths: attachments.filter((file) => file.mediaType).map((file) => file.path),
-      threadId,
-      signal: controller.signal,
-      reasoningEffort: settings.reasoningEffort,
-      sandboxMode: "workspace-write",
-      approvalPolicy: "never",
-      networkAccessEnabled: true,
-      webSearchMode: "live",
+      images: attachments.filter((file) => file.mediaType).map((file) => file.path),
+      session: { key: sessionKey, threadId },
+      model: { name: agent.model, reasoningEffort: settings.reasoningEffort, provider: agent },
+      permissions: { files: "workspace", network: true, webSearch: "live" },
       // 保留研究者在 Codex 里配置的 MCP 服务，另外加上提问工具。
-      enableMcpServers: true,
-      mcpServers: { autoresearch_questions: questionServer },
-      model: agent.model,
-      configOverrides: agent.configOverrides,
-      extraEnv: agent.env,
+      tools: { mcpServers: { autoresearch_questions: questionServer }, userMcpServers: true },
       // 不重放整个任务；只有已知上游瞬时错误可以等待后续接原会话。
-      timeoutMs: 45 * 60_000,
-      maxAttempts: 1,
-      maxRecoveryAttempts: 5,
+      limits: { timeoutMs: 45 * 60_000, maxAttempts: 1, maxRecoveryAttempts: 5 },
+      signal: controller.signal,
+    }, {
+      onRuntime: (runtime) => { callLog.source = `${runtime} · ${agent.label}`; },
+      onNotice: noticeLogger(sessionKey),
       onThread: async (id) => updatePaperState((currentPaper) => {
         if (id) currentPaper.agentThreadId = id;
         else delete currentPaper.agentThreadId;
       }),
     });
-
     const assistantMessage = {
       id: randomUUID(),
       role: "assistant",
@@ -1713,6 +1731,7 @@ const environments = new ProjectEnvironmentService({
 
 experiments = new ExperimentLab({
   projectRoot: assertProjectId,
+  onJobMonitor: (status) => appLog.info("experiment.job-monitor", status),
   // 设计实验从设想（Idea）出发：读取设想，创建实验后把实验编号记回设想上。
   loadIdea: async (projectId, ideaId) => {
     const { project } = await loadProject(projectId);
@@ -1734,47 +1753,38 @@ experiments = new ExperimentLab({
     };
   },
   environments,
-  runAgent: async (prompt, { workingDirectory, threadId, network, env, signal, onThread, onEvent, onRetry, conversationId, shellEnvironment, imagePaths }) => {
-    const settings = await currentSettings();
-    const agent = await llmService.agentRuntime();
+  // 实验 agent：工作目录可写，联网与否按实验设置；提问工具由实验目录里的 question-server 提供。
+  runAgent: async (prompt, { workingDirectory, threadId, network, env, signal, onThread, onEvent, onRetry, onWarning, conversationId, shellEnvironment, imagePaths }) => {
     const questionEnv = {
       AUTORESEARCH_QUESTION_REQUESTS: join(workingDirectory, ".ar", "conversations", conversationId, "questions"),
       AUTORESEARCH_QUESTION_ANSWERS: join(workingDirectory, ".ar", "conversations", conversationId, "question-answers"),
     };
     if (!process.env.AUTORESEARCH_NODE_PATH && process.versions.electron) questionEnv.ELECTRON_RUN_AS_NODE = "1";
-    return runResearchAgent("experiment", prompt, {
-      codexHome,
+    const sessionKey = `experiment:${workingDirectory}:${conversationId}`;
+    return agentRuntimes.runTurn({
+      prompt,
       workingDirectory,
-      env,
-      imagePaths,
-      threadId,
-      onThread,
-      onEvent,
-      onRetry,
-      signal,
-      shellEnvironment,
-      mcpServers: {
-        autoresearch_questions: {
-          command: process.env.AUTORESEARCH_NODE_PATH || process.execPath,
-          args: [join(workingDirectory, ".ar", "question-server.mjs")],
-          env: questionEnv,
-          default_tools_approval_mode: "approve",
-          required: true,
-          tool_timeout_sec: 2700,
+      images: imagePaths,
+      session: { key: sessionKey, threadId },
+      model: await agentModel(),
+      permissions: { files: "workspace", network, webSearch: network ? "live" : "off" },
+      tools: {
+        mcpServers: {
+          autoresearch_questions: {
+            command: process.env.AUTORESEARCH_NODE_PATH || process.execPath,
+            args: [join(workingDirectory, ".ar", "question-server.mjs")],
+            env: questionEnv,
+            default_tools_approval_mode: "approve",
+            required: true,
+            tool_timeout_sec: 2700,
+          },
         },
       },
-      sandboxMode: "workspace-write",
-      networkAccessEnabled: network,
-      webSearchMode: network ? "live" : "disabled",
-      model: agent.model,
-      configOverrides: agent.configOverrides,
-      extraEnv: agent.env,
+      environment: { env, shell: shellEnvironment },
       // 不重放整个任务；只有已知上游瞬时错误可以等待后续接原会话。
-      maxAttempts: 1,
-      maxRecoveryAttempts: 5,
-      timeoutMs: 45 * 60_000,
-      ...(settings.reasoningEffort ? { reasoningEffort: settings.reasoningEffort } : {}),
-    });
+      limits: { timeoutMs: 45 * 60_000, maxAttempts: 1, maxRecoveryAttempts: 5 },
+      signal,
+    }, { onThread, onEvent, onRetry, onNotice: noticeLogger(sessionKey, onWarning) });
   },
   // 后台任务用 Electron 自带的 Node 运行；打包时关闭了 RunAsNode 熔断器的话，可以指定一个独立的 node。
   nodePath: process.env.AUTORESEARCH_NODE_PATH || process.execPath,
@@ -1788,12 +1798,12 @@ const executableExtensions = /\.(?:exe|com|bat|cmd|ps1|psm1|vbs|vbe|js|jse|mjs|c
 async function collectDiagnostics() {
   const settled = async (promise, fallback) => { try { return await promise; } catch { return fallback; } };
   const status = getCodexSdkStatus({ codexHome });
-  const [version, configText, agent, settings, appServer, entries] = await Promise.all([
+  const [version, configText, agent, settings, runtimes, entries] = await Promise.all([
     settled(codexVersion(status.cliPath), ""),
     settled(readFile(codexConfigPath, "utf8"), ""),
     settled(llmService.agentRuntime(), { label: "读取失败" }),
     settled(currentSettings(), {}),
-    resolveAppServer().then(() => "是", () => "否"),
+    settled(agentRuntimes.status(), []),
     settled(Promise.all([...experiments.entries.values()].map((entry) => entry.catch(() => null))), []),
   ]);
   const runningJobs = entries.flatMap((entry) => [...(entry?.jobs.values() ?? [])].filter((job) => job.status === "running"));
@@ -1801,8 +1811,9 @@ async function collectDiagnostics() {
     app: { version: app.getVersion(), packaged: app.isPackaged, dataRoot, userData: app.getPath("userData"), logDir, exePath: process.execPath },
     build,
     codex: {
-      cliPath: status.cliPath, version, home: codexHome, appServer,
-      runtime: "研究使用 SDK；应用迭代按任务设置运行",
+      cliPath: status.cliPath, version, home: codexHome, sessions: codexSessions.size,
+      appServer: runtimes.some((item) => item.id === "codex-app-server" && item.available) ? "是" : "否",
+      runtime: runtimes.map((item) => `${item.id}${item.preferred ? "（优先）" : ""}：${item.available ? "可用" : "不可用"}`).join("；") || "未登记",
       config: summarizeCodexConfig(configText, parseToml),
     },
     agent: { label: agent.label, model: agent.model, baseUrl: agent.configOverrides?.model_providers?.autoresearch?.base_url },
@@ -2021,9 +2032,13 @@ function registerHandlers() {
     return store.locked(projectId, () => store.rename(projectId, discussionId, title));
   });
   ipcMain.handle("discussion:delete", (_event, { projectId, discussionId }) => {
-    if (discussionAgentRuns.has(discussionKey(projectId, assertDiscussionId(discussionId)))) throw new Error("这个讨论正在运行，请先停止再删除。");
+    const id = assertDiscussionId(discussionId);
     const store = discussionStore(projectId);
-    return store.locked(projectId, () => store.remove(projectId, discussionId));
+    return store.locked(projectId, async () => {
+      if (discussionAgentRuns.has(discussionKey(projectId, id))) throw new Error("这个讨论正在运行，请先停止再删除。");
+      await agentRuntimes.closeSession(`discussion:${projectId}:${id}`);
+      return store.remove(projectId, id);
+    });
   });
   ipcMain.handle("chat:send", (_event, payload) => {
     const paperIds = Array.isArray(payload?.paperIds) ? payload.paperIds : [];
@@ -2101,112 +2116,114 @@ if (!app.requestSingleInstanceLock()) {
   });
   app.whenReady().then(async () => {
     app.setAppUserModelId("io.autoresearch.desktop");
-    await initializeDataRoot();
-    const checkResearchIdle = async () => {
-      const entries = await Promise.all([...experiments.entries.values()].map((entry) => entry.catch(() => null)));
-      if (activePaperAnalyses.size || activePaperAgents.size || paperAgentRuns.size || discussionAgentRuns.size || await environments.hasOperations()
-        || entries.some((entry) => [...(entry?.conversations.values() ?? [])].some((runtime) => runtime.turn)
-          || [...(entry?.jobs.values() ?? [])].some((job) => job.status === "running"))) throw new Error("请等当前研究任务完成后再打开安装程序或重启。");
-    };
-    if (!launch.preview) iterations = new AppIterations({
-      profile: app.getPath("userData"),
-      resolveAttachments: (ids) => chatAttachments.resolve(ids),
-      getDataRoot: () => dataRoot,
-      appRoot: !app.isPackaged && !isDev ? dirname(here) : undefined,
-      installer: app.isPackaged && process.platform === "win32" ? {
-        version: app.getVersion(),
-        prompt: async ({ version, path }) => {
-          const options = { type: "info", title: "AutoResearch 更新", message: `AutoResearch ${version} 已准备好`, detail: "安装包已校验。现在打开 Windows 安装向导？", buttons: ["打开安装向导", "稍后安装"], defaultId: 0, cancelId: 1, noLink: true };
-          const result = mainWindow && !mainWindow.isDestroyed() ? await dialog.showMessageBox(mainWindow, options) : await dialog.showMessageBox(options);
-          if (result.response === 1) return;
-          await checkResearchIdle();
-          const error = await shell.openPath(path);
-          if (error) throw new Error(`无法打开 Windows 安装向导：${error}`);
-        },
-      } : undefined,
-      restart: async (phase) => {
-        if (phase === "check") {
-          await checkResearchIdle();
-          return { executable: process.execPath, args: [app.getAppPath(), ...process.argv.slice(2)] };
-        } else {
-          if (phase === "relaunch") app.relaunch({ args: [app.getAppPath(), ...process.argv.slice(2)] });
-          setImmediate(() => app.quit());
-        }
-      },
-      // 答疑 Agent：独立的只读 Codex 会话，与主 Agent 并行，不能改文件、不联网。
-      assistant: async (prompt, options) => {
-        const agent = await llmService.agentRuntime();
-        const settings = await currentSettings();
-        return runCodexSdk(prompt, {
-          codexHome,
-          ...options,
-          timeoutMs: 15 * 60_000,
-          model: agent.model,
-          configOverrides: agent.configOverrides,
-          extraEnv: agent.env,
-          ...(settings.reasoningEffort ? { reasoningEffort: settings.reasoningEffort } : {}),
-          sandboxMode: "read-only",
-          approvalPolicy: "never",
-          networkAccessEnabled: false,
-          webSearchMode: "disabled",
-          maxAttempts: 3,
-        });
-      },
-      agent: async (prompt, { runtime, access = "full", ...options }) => {
-        const agent = await llmService.agentRuntime();
-        const settings = await currentSettings();
-        const runtimeOptions = {
-          codexHome,
-          ...options,
-          timeoutMs: 45 * 60_000,
-          model: agent.model,
-          configOverrides: agent.configOverrides,
-          extraEnv: agent.env,
-          ...(settings.reasoningEffort ? { reasoningEffort: settings.reasoningEffort } : {}),
-        };
-        if (runtime === "app-server") return runCodexAppServer(prompt, { ...runtimeOptions, access });
-        const full = access === "full";
-        return runCodexSdk(prompt, {
-          ...runtimeOptions,
-          sandboxMode: full ? "danger-full-access" : "workspace-write",
-          approvalPolicy: "never",
-          networkAccessEnabled: full,
-          webSearchMode: full ? "live" : "disabled",
-          maxAttempts: 1,
-        });
-      },
-    });
-    if (iterations) iterationDriftTimer = setInterval(() => { void iterations.checkDrift().catch(() => {}); }, 30_000);
-    const iterationService = () => {
-      if (!iterations) throw new Error("候选预览中无法发起迭代操作。");
-      return iterations;
-    };
-    ipcMain.handle("iteration:mode", () => ({ preview: launch.preview }));
-    ipcMain.handle("iteration:snapshot", () => iterationService().snapshot());
-    ipcMain.handle("iteration:choose", async () => {
-      const service = iterationService();
-      const selection = await dialog.showOpenDialog(mainWindow, { title: "选择 AutoResearch 源码仓库", properties: ["openDirectory"] });
-      if (!selection.canceled) await service.perform("bind", { path: selection.filePaths[0] });
-    });
-    ipcMain.handle("iteration:action", (_event, { action, input }) => iterationService().perform(action, input));
-    ipcMain.handle("iteration:diff", (_event, { id }) => iterationService().diff(id));
-    ipcMain.handle("iteration:patch", (_event, { id, file }) => iterationService().patch(id, file));
-    ipcMain.handle("iteration:artifact", (_event, { id, verifyId, kind, file }) => iterationService().artifact(id, verifyId, kind, file));
-    registerHandlers();
-    const workspace = await workspaceLoad();
-    if (!launch.preview) {
-      await experiments.recover(workspace.projects.map((project) => project.id));
-      await migrateProjectDirectories(workspace.projects);
+    try {
+      await startApplication();
+    } catch (error) {
+      // 以前启动出错时窗口根本不出现，研究者看不到任何提示。现在写日志并说明去哪里看。
+      appLog.error("app.start-failed", { error });
+      dialog.showErrorBox("AutoResearch 无法启动", `${error?.message ?? error}\n\n详细信息已写入日志：${logDir}\n请把这个目录里的 main.log 发给开发者。`);
+      app.exit(1);
     }
-    createWindow();
-    app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
-    appLog.info("app.ready", { dataRoot, projects: workspace.projects.length });
-  }).catch((error) => {
-    appLog.error("app.start-failed", { error });
-    dialog.showErrorBox("AutoResearch 无法启动", `${error?.message ?? error}\n\n详细信息已写入日志：${logDir}\n请把这个目录里的 main.log 发给开发者。`);
-    app.exit(1);
   });
   app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
+}
+
+/** 启动：打开数据目录、创建各项服务、注册界面接口、恢复实验状态、打开窗口。出错时由调用方写日志并提示。 */
+async function startApplication() {
+  await initializeDataRoot();
+  const checkResearchIdle = async () => {
+    const entries = await Promise.all([...experiments.entries.values()].map((entry) => entry.catch(() => null)));
+    if (activePaperAnalyses.size || activePaperAgents.size || paperAgentRuns.size || discussionAgentRuns.size || await environments.hasOperations()
+      || entries.some((entry) => [...(entry?.conversations.values() ?? [])].some((runtime) => runtime.turn)
+        || [...(entry?.jobs.values() ?? [])].some((job) => job.status === "running"))) throw new Error("请等当前研究任务完成后再打开安装程序或重启。");
+  };
+  if (!launch.preview) iterations = new AppIterations({
+    profile: app.getPath("userData"),
+    resolveAttachments: (ids) => chatAttachments.resolve(ids),
+    getDataRoot: () => dataRoot,
+    appRoot: !app.isPackaged && !isDev ? dirname(here) : undefined,
+    installer: app.isPackaged && process.platform === "win32" ? {
+      version: app.getVersion(),
+      prompt: async ({ version, path }) => {
+        const options = { type: "info", title: "AutoResearch 更新", message: `AutoResearch ${version} 已准备好`, detail: "安装包已校验。现在打开 Windows 安装向导？", buttons: ["打开安装向导", "稍后安装"], defaultId: 0, cancelId: 1, noLink: true };
+        const result = mainWindow && !mainWindow.isDestroyed() ? await dialog.showMessageBox(mainWindow, options) : await dialog.showMessageBox(options);
+        if (result.response === 1) return;
+        await checkResearchIdle();
+        const error = await shell.openPath(path);
+        if (error) throw new Error(`无法打开 Windows 安装向导：${error}`);
+      },
+    } : undefined,
+    restart: async (phase) => {
+      if (phase === "check") {
+        await checkResearchIdle();
+        return { executable: process.execPath, args: [app.getAppPath(), ...process.argv.slice(2)] };
+      } else {
+        if (phase === "relaunch") app.relaunch({ args: [app.getAppPath(), ...process.argv.slice(2)] });
+        setImmediate(() => app.quit());
+      }
+    },
+    // 答疑 Agent：独立的只读 Codex 会话，与主 Agent 并行，不能改文件、不联网。
+    // 只读、可整轮重试（最多 3 次），固定用 SDK 运行时，行为与以前一致。
+    assistant: async (prompt, { env, workingDirectory, signal, imagePaths }) => agentRuntimes.runTurn({
+      runtime: "codex-sdk",
+      prompt,
+      workingDirectory,
+      images: imagePaths,
+      model: await agentModel(),
+      permissions: { files: "read-only", network: false, webSearch: "off" },
+      environment: { env },
+      limits: { timeoutMs: 15 * 60_000, maxAttempts: 3 },
+      signal,
+    }, { onNotice: noticeLogger(null) }),
+    agent: async (prompt, { runtime, access = "full", ...options }) => {
+      const agent = await llmService.agentRuntime();
+      const settings = await currentSettings();
+      const runtimeOptions = {
+        codexHome,
+        ...options,
+        timeoutMs: 45 * 60_000,
+        model: agent.model,
+        configOverrides: agent.configOverrides,
+        extraEnv: agent.env,
+        ...(settings.reasoningEffort ? { reasoningEffort: settings.reasoningEffort } : {}),
+      };
+      if (runtime === "app-server") return runCodexAppServer(prompt, { ...runtimeOptions, access });
+      const full = access === "full";
+      return runCodexSdk(prompt, {
+        ...runtimeOptions,
+        sandboxMode: full ? "danger-full-access" : "workspace-write",
+        approvalPolicy: "never",
+        networkAccessEnabled: full,
+        webSearchMode: full ? "live" : "disabled",
+        maxAttempts: 1,
+      });
+    },
+  });
+  if (iterations) iterationDriftTimer = setInterval(() => { void iterations.checkDrift().catch(() => {}); }, 30_000);
+  const iterationService = () => {
+    if (!iterations) throw new Error("候选预览中无法发起迭代操作。");
+    return iterations;
+  };
+  ipcMain.handle("iteration:mode", () => ({ preview: launch.preview }));
+  ipcMain.handle("iteration:snapshot", () => iterationService().snapshot());
+  ipcMain.handle("iteration:choose", async () => {
+    const service = iterationService();
+    const selection = await dialog.showOpenDialog(mainWindow, { title: "选择 AutoResearch 源码仓库", properties: ["openDirectory"] });
+    if (!selection.canceled) await service.perform("bind", { path: selection.filePaths[0] });
+  });
+  ipcMain.handle("iteration:action", (_event, { action, input }) => iterationService().perform(action, input));
+  ipcMain.handle("iteration:diff", (_event, { id }) => iterationService().diff(id));
+  ipcMain.handle("iteration:patch", (_event, { id, file }) => iterationService().patch(id, file));
+  ipcMain.handle("iteration:artifact", (_event, { id, verifyId, kind, file }) => iterationService().artifact(id, verifyId, kind, file));
+  registerHandlers();
+  const workspace = await workspaceLoad();
+  if (!launch.preview) {
+    await experiments.recover(workspace.projects.map((project) => project.id));
+    await migrateProjectDirectories(workspace.projects);
+  }
+  createWindow();
+  app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+  appLog.info("app.ready", { dataRoot, projects: workspace.projects.length });
 }
 
 let stoppingSafely = false;
@@ -2217,7 +2234,7 @@ app.on("before-quit", (event) => {
   clearInterval(iterationDriftTimer);
   // 先持久化 agent 的中断状态；后台任务保持独立运行。
   appLog.info("app.quit");
-  void Promise.all([experiments.stopAll(), iterations?.shutdown()])
+  void Promise.all([experiments.stopAll().finally(() => agentRuntimes.closeAll()), iterations?.shutdown()])
     .catch((error) => appLog.error("app.quit-save-failed", { error }))
     .finally(() => app.quit());
 });

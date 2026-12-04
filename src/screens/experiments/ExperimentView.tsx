@@ -65,7 +65,7 @@ const jobStatusLabel: Record<ExperimentJobStatus, { label: string; tone: Tone }>
   failed: { label: "失败", tone: "red" },
   rejected: { label: "未运行", tone: "gray" },
   stopped: { label: "已停止", tone: "gray" },
-  lost: { label: "进程丢失", tone: "red" },
+  lost: { label: "退出码未知", tone: "red" },
 };
 
 function clock(value: string | undefined) {
@@ -650,10 +650,11 @@ function jobMeta(job: ExperimentJob) {
 
 function jobState(job: ExperimentJob) {
   if (job.status === "pending") return `提交于 ${clock(job.requestedAt)}`;
-  if (job.status === "running") return `已运行 ${duration(job.startedAt)}`;
+  if (job.status === "running") return job.monitorState === "detached" ? "执行进程仍在，监控已中断"
+    : job.monitorState === "unknown" ? "正在核对执行进程" : `已运行 ${duration(job.startedAt)}`;
   if (job.status === "done" || job.status === "failed") return `退出码 ${job.exitCode ?? "未知"} · ${duration(job.startedAt, job.finishedAt)}`;
   if (job.status === "stopped") return `运行 ${duration(job.startedAt, job.finishedAt)} 后停止`;
-  if (job.status === "lost") return "没有拿到退出码";
+  if (job.status === "lost") return "执行进程已结束，请查看日志";
   return "没有运行";
 }
 
@@ -675,7 +676,7 @@ function JobCard({ job, busy, onAction, onShowLog }: { job: ExperimentJob; busy:
       <button className="button" disabled={busy} onClick={() => onAction("reject")}>不运行</button>
     </div>}
     {job.status === "running" && <div className="exp-job-actions">
-      <span>{job.origin === "user" && !job.notify ? "结束后不会唤醒 agent，结果会随你的下一条消息交给它。" : "结束后会自动把结果交给 agent。"}</span>
+      <span>{job.monitorState ? "请等平台核对执行状态，并查看日志和结果后决定是否重跑。" : job.origin === "user" && !job.notify ? "结束后不会唤醒 agent，结果会随你的下一条消息交给它。" : "结束后会自动把结果交给 agent。"}</span>
       <button className="button" onClick={onShowLog}><Terminal size={12} />在终端查看</button>
       <button className="button exp-danger" disabled={busy} onClick={() => onAction("stop")}>停止</button>
     </div>}

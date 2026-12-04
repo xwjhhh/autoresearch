@@ -22,13 +22,14 @@ export async function resolveAppServer(env = process.env) {
 }
 
 export class AppServerConnection {
-  constructor(executable, { env, cwd, spawnProcess = spawn, onMessage = () => {}, access = "restricted", projects = {} } = {}) {
+  /** args：额外的命令行参数；不传时按 access 设置应用迭代用的功能开关和信任目录。 */
+  constructor(executable, { env, cwd, spawnProcess = spawn, onMessage = () => {}, access = "restricted", projects = {}, args } = {}) {
     this.outbound = 0;
     this.waiting = new Map();
     const trust = Object.keys(projects).flatMap((root) => ["-c", `projects.${JSON.stringify(root)}.trust_level="trusted"`]);
     const disabled = disabledFeatures[access].flatMap((feature) => ["--disable", feature]);
     const enabled = access === "full" ? ["--enable", "hooks", "--enable", "multi_agent"] : ["--enable", "request_permissions_tool"];
-    this.child = spawnProcess(executable, ["app-server", "--listen", "stdio://", ...trust, ...enabled, ...disabled], { env, cwd, windowsHide: true, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"] });
+    this.child = spawnProcess(executable, ["app-server", "--listen", "stdio://", ...(args ?? [...trust, ...enabled, ...disabled])], { env, cwd, windowsHide: true, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"] });
     this.child.stderr.resume();
     this.reader = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
     this.reader.on("line", (line) => {

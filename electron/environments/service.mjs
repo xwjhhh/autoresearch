@@ -18,7 +18,9 @@ const clearPlan = (request) => {
   delete request.plan;
   request.changes = request.packages.map((name) => ({ name, before: null, after: "待解析" }));
 };
-const normal = (path) => resolve(path).replace(/\\/g, "/").toLowerCase();
+const normal = (path) => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
+const environmentKey = (entry) => entry.environment ? normal(entry.environment.prefix) : "";
+const inUseMessage = "有实验或平台终端正在使用这个环境，请先停止任务并关闭终端。";
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; } };
 const json = async (path, fallback) => { try { return JSON.parse(await readFile(path, "utf8")); } catch (error) { if (error.code === "ENOENT") return fallback; throw error; } };
 async function save(path, value) {
@@ -43,6 +45,7 @@ export class ProjectEnvironmentService {
     Object.assign(this, { dataRoot, environmentRoot, project, experiments, notify, emit, env, platform });
     this.entries = new Map();
     this.leases = new Map();
+    this.prefixOperations = new Map();
     this.discovery = null;
     this.run = run || (async (file, args, options = {}) => {
       try {
@@ -82,9 +85,18 @@ export class ProjectEnvironmentService {
   }
   async persist(entry) { await save(join(entry.directory, "environment.json"), { ...entry, directory: undefined }); }
   publish(entry) { this.emit({ projectId: entry.projectId }); }
+  publishUsage(entry) {
+    this.publish(entry);
+    const key = environmentKey(entry);
+    if (!key) return;
+    for (const pending of this.entries.values()) {
+      void pending.then((peer) => { if (peer !== entry && environmentKey(peer) === key) this.publish(peer); }, () => {});
+    }
+  }
   reset() {
     this.entries.clear();
     this.leases.clear();
+    this.prefixOperations.clear();
     this.discovery = null;
   }
   isBusy() { return [...this.leases.values()].some((entry) => entry.count > 0); }
@@ -131,41 +143,59 @@ export class ProjectEnvironmentService {
     const packages = JSON.parse(await this.run(conda.executable, ["list", "--prefix", canonical, "--json"])).map((item) => ({ name: item.name, version: item.version, source: item.channel === "pypi" || item.build_string === "pypi_0" ? "pip" : "conda", purpose: "" })).sort((a, b) => a.name.localeCompare(b.name));
     return { prefix: canonical, pythonVersion: data.version, architecture: data.architecture, packages };
   }
-  async uniqueBinding(entry, prefix) {
-    const root = dirname(entry.directory);
-    for (const item of await readdir(root, { withFileTypes: true }).catch(() => [])) {
-      if (!item.isDirectory() || item.name === entry.projectId) continue;
-      const other = await json(join(root, item.name, "environment.json"), null);
-      if (other?.environment && normal(other.environment.prefix) === normal(prefix)) throw new Error("这个环境已绑定另一个课题，请为当前课题选择独立环境。");
-    }
+  async sharedEntries(entry, key = environmentKey(entry)) {
+    if (!key) return [];
+    const directories = await readdir(dirname(entry.directory), { withFileTypes: true }).catch((error) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    const peers = await Promise.all(directories.filter((item) => item.isDirectory() && isProjectId(item.name) && item.name !== entry.projectId).map((item) => this.entry(item.name).catch((error) => {
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    })));
+    return peers.filter((peer) => peer && environmentKey(peer) === key);
+  }
+  async sharedInUse(entry) {
+    for (const peer of await this.sharedEntries(entry)) if (await this.locked(peer)) return true;
+    return false;
   }
   async get(projectId) {
     const entry = await this.entry(projectId);
     const conda = await this.discover(entry.environment?.condaExecutable || "").catch(() => null);
     const project = await this.project(projectId);
     const experiments = await this.experiments(projectId);
+    const changing = this.prefixOperations.get(environmentKey(entry)) === "update";
+    const bindingLocked = changing || await this.locked(entry);
     return copy({ projectId, projectTitle: project.title, suggestedName: `ar-${project.title}`.slice(0, 50), prefix: this.defaultPrefix(projectId), condaExecutable: conda?.executable || "", condaDetected: !!conda,
       environment: entry.environment, packages: entry.packages, experiments, history: entry.history, error: entry.error, operation: entry.operation, progress: entry.progress,
-      locked: await this.locked(entry), request: entry.requests.find((item) => ["pending", "installing", "failed"].includes(item.status)) || null,
+      bindingLocked, locked: bindingLocked || await this.sharedInUse(entry), request: entry.requests.find((item) => ["pending", "installing", "failed"].includes(item.status)) || null,
       availableEnvironments: (conda?.envs || []).map((prefix) => ({ prefix, name: basename(prefix), base: normal(prefix) === normal(conda.base) })) });
   }
-  async mutate(projectId, operation, action, { readOnly = false } = {}) {
+  async mutate(projectId, operation, action, { readOnly = false, prefix = "" } = {}) {
     const entry = await this.entry(projectId);
     if (entry.operation) throw new Error("环境操作正在进行，请稍后再试。");
     entry.operation = operation; entry.progress = 5;
+    const reserved = new Set();
     try {
-      if (!readOnly && await this.locked(entry)) throw new Error("有实验或平台终端正在使用这个环境，请先停止任务并关闭终端。");
-      await this.persist(entry); this.publish(entry);
+      const target = isAbsolute(prefix) ? normal(operation === "bind" ? await realpath(prefix) : prefix) : "";
+      const keys = [environmentKey(entry), target].filter(Boolean);
+      if (keys.some((key) => this.prefixOperations.has(key))) throw new Error("这个环境正在被另一个课题检查或变更，请稍后再试。");
+      for (const key of keys) { this.prefixOperations.set(key, operation); reserved.add(key); }
+      if (!readOnly && (await this.locked(entry) || (["plan", "update"].includes(operation) && await this.sharedInUse(entry)))) throw new Error(inUseMessage);
+      await this.persist(entry);
+      if (operation === "update") this.publishUsage(entry); else this.publish(entry);
       const progress = async (value) => { entry.progress = value; this.publish(entry); };
       await action(entry, progress);
       entry.error = "";
     } catch (error) {
       const message = String(error.message || error);
-      if (!message.startsWith("有实验或平台终端正在使用这个环境")) entry.error = message.slice(0, 6000);
+      if (message !== inUseMessage && !message.startsWith("这个环境正在被另一个课题")) entry.error = message.slice(0, 6000);
       throw error;
     } finally {
       entry.operation = null; entry.progress = 0;
-      await this.persist(entry); this.publish(entry);
+      try { await this.persist(entry); }
+      finally { for (const key of reserved) this.prefixOperations.delete(key); }
+      if (operation === "update") this.publishUsage(entry); else this.publish(entry);
     }
     return this.get(projectId);
   }
@@ -184,32 +214,39 @@ export class ProjectEnvironmentService {
     Object.assign(entry.environment, { pythonVersion: inspected.pythonVersion, architecture: inspected.architecture, checkedAt: now() });
     return changed;
   }
+  async syncSharedInspection(entry, inspected) {
+    for (const peer of await this.sharedEntries(entry)) {
+      if (!await this.syncInspection(peer, inspected)) continue;
+      await this.record(peer, "同步共享环境依赖", "此环境的依赖已在另一个课题中更新，旧安装计划需要重新解析。");
+      await this.persist(peer); this.publish(peer);
+    }
+  }
   async bind(projectId, input) {
+    const prefix = String(input.prefix || "");
     return this.mutate(projectId, "bind", async (entry, progress) => {
       const name = String(input.name || "").trim();
       if (!name || name.length > 50) throw new Error("请填写 1–50 字的环境显示名称。");
       const conda = await this.discover(input.condaExecutable || entry.environment?.condaExecutable || "");
       if (!conda) throw new Error("尚未找到 Conda，请填写 Conda 程序位置。");
       await progress(30);
-      const inspected = await this.inspect(String(input.prefix || ""), conda);
-      await this.uniqueBinding(entry, inspected.prefix);
+      const inspected = await this.inspect(prefix, conda);
       await progress(80);
       entry.environment = { name, prefix: inspected.prefix, condaExecutable: conda.executable, pythonVersion: inspected.pythonVersion, architecture: inspected.architecture, revision: (entry.environment?.revision || 0) + 1, checkedAt: now(), diskUsage: "未统计" };
       entry.packages = inspected.packages;
       for (const request of entry.requests) clearPlan(request);
       await this.record(entry, "绑定课题 Conda 环境", `绑定 ${name}；所有课题实验复用此环境。`);
-    });
+    }, { prefix });
   }
   async create(projectId, input) {
+    const target = input.prefix == null ? this.defaultPrefix(projectId) : String(input.prefix).trim();
     return this.mutate(projectId, "create", async (entry, progress) => {
       if (entry.environment) throw new Error("课题已绑定环境，不会重复创建；需要更换时请绑定已有环境。");
       const name = String(input.name || "").trim();
       if (!name || name.length > 50 || !/^3\.(?:9|10|11|12|13|14)$/.test(input.pythonVersion)) throw new Error("环境名称或 Python 版本无效。");
-      const target = input.prefix == null ? this.defaultPrefix(projectId) : String(input.prefix).trim();
       if (!isAbsolute(target) || (process.platform === "win32" && parse(target).root.length === 1)) throw new Error("环境保存位置必须是绝对路径。");
       const prefix = resolve(target);
       try { await lstat(prefix); throw new Error("目标目录已经存在。请检查之前创建的环境并使用“绑定已有环境”，不会覆盖或删除该目录。"); } catch (error) { if (error.code !== "ENOENT") throw error; }
-      await this.uniqueBinding(entry, prefix);
+      if ((await this.sharedEntries(entry, normal(prefix))).length) throw new Error("目标目录已被课题绑定。请恢复原环境，或选择其他目录创建环境。");
       const conda = await this.discover(input.condaExecutable);
       if (!conda) throw new Error("未找到 Conda。");
       await progress(25);
@@ -219,7 +256,7 @@ export class ProjectEnvironmentService {
       entry.environment = { name, prefix: inspected.prefix, condaExecutable: conda.executable, pythonVersion: inspected.pythonVersion, architecture: inspected.architecture, revision: 1, checkedAt: now(), diskUsage: "未统计" };
       entry.packages = inspected.packages;
       await this.record(entry, "创建课题 Conda 环境", `Python ${input.pythonVersion}；所有课题实验复用此环境。`);
-    });
+    }, { prefix: target });
   }
   async check(projectId) {
     return this.mutate(projectId, "check", async (entry, progress) => {
@@ -235,19 +272,19 @@ export class ProjectEnvironmentService {
   }
   async acquire(projectId, required = true) {
     const entry = await this.entry(projectId);
-    if (entry.operation) throw new Error("课题环境正在检查或变更，请稍后再运行。");
+    if (entry.operation || this.prefixOperations.get(environmentKey(entry)) === "update") throw new Error("课题环境正在检查或变更，请稍后再运行。");
     if ((required || entry.environment) && (!entry.environment || entry.error)) throw new Error(entry.error || "请先在“运行环境”为课题创建或绑定 Conda 环境。");
     const lease = this.leases.get(entry.directory) || { count: 0 };
-    lease.count++; this.leases.set(entry.directory, lease); this.publish(entry);
+    lease.count++; this.leases.set(entry.directory, lease); this.publishUsage(entry);
     let released = false;
-    return { environment: copy(entry.environment), env: environmentVariables(this.env, entry.environment, this.platform), release: () => { if (!released) { released = true; lease.count--; this.publish(entry); } } };
+    return { environment: copy(entry.environment), env: environmentVariables(this.env, entry.environment, this.platform), release: () => { if (!released) { released = true; lease.count--; this.publishUsage(entry); } } };
   }
   async trackTerminal(projectId, pid) {
     const entry = await this.entry(projectId);
     if (!Number.isInteger(pid) || pid <= 0) return;
     entry.terminals = entry.terminals.filter((item) => alive(item.pid));
     entry.terminals.push({ pid, startedAt: now() });
-    await this.persist(entry); this.publish(entry);
+    await this.persist(entry); this.publishUsage(entry);
   }
   async writeWorkspaceInfo(workspace, environment) {
     const directory = join(workspace, ".ar");
@@ -355,6 +392,7 @@ export class ProjectEnvironmentService {
         await this.syncInspection(entry, after);
         // 校验前先持久化已经发生的安装结果，避免关闭应用后仍显示安装前清单。
         await this.persist(entry); this.publish(entry);
+        await this.syncSharedInspection(entry, after);
         await this.run(this.python(entry.environment.prefix), ["-I", "-m", "pip", "check"], { env: environmentVariables(buildJobEnv(this.env), entry.environment, this.platform) });
         request.status = "approved"; completed = { request, changes: fresh.changes.length };
         clearPlan(request);
@@ -362,7 +400,10 @@ export class ProjectEnvironmentService {
       } catch (error) {
         request.status = "failed"; clearPlan(request);
         const after = await this.inspect(entry.environment.prefix, conda).catch(() => null);
-        if (after) await this.syncInspection(entry, after);
+        if (after) {
+          await this.syncInspection(entry, after);
+          await this.syncSharedInspection(entry, after);
+        }
         await this.record(entry, "依赖更新失败", "保留实际环境与已安装包，请检查错误；没有自动重建或回滚环境。");
         throw error;
       }

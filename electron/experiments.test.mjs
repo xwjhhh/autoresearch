@@ -11,6 +11,7 @@ import { EventEmitter } from "node:events";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { ExperimentLab, buildJobEnv, lastLogLine, paperMarkdown } from "./experiments/service.mjs";
+import { findWindowsJobProcesses } from "./experiments/job-processes.mjs";
 import { agentBrief, executionPolicy, formatDuration, userTurnPrompt, wakePrompt } from "./experiments/brief.mjs";
 
 const projectId = "22222222-2222-4222-8222-222222222222";
@@ -26,7 +27,7 @@ async function waitFor(check, timeout = 8000) {
   }
 }
 
-function setup({ turns = [], settings, platform = process.platform, nodePath } = {}) {
+function setup({ turns = [], settings, platform = process.platform, nodePath, jobProcessSnapshot, killTree } = {}) {
   const calls = [];
   const updates = [];
   let root;
@@ -52,6 +53,8 @@ function setup({ turns = [], settings, platform = process.platform, nodePath } =
       emit: (update) => updates.push(update),
       pollMs: 40,
       platform,
+      ...(jobProcessSnapshot ? { jobProcessSnapshot } : {}),
+      ...(killTree ? { killTree } : {}),
       ...(nodePath ? { nodePath } : {}),
     });
   };
@@ -1041,6 +1044,80 @@ test("失败的 agent 回合不会丢失尚未送达的设置通知", async () =
     await waitFor(async () => ctx.calls.length === 3 && (await lab.get(projectId, "exp_001")).experiment.agent === "idle");
     assert.match(ctx.calls[2].prompt, /允许联网：关/);
   } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true }); }
+});
+
+test("重开应用时接回旧版误报丢失的任务，阻止换命令重跑并继续核对进程", async () => {
+  const startedAt = new Date(Date.now() - 60_000).toISOString();
+  const createdAt = new Date(Date.parse(startedAt) + 500).toISOString();
+  const reference = { state: "running", pid: 840001, runnerPid: 840002, startedAt };
+  const worker = { pid: 840003, parentPid: reference.pid, name: "python.exe", createdAt };
+  const nextWorker = { ...worker, pid: 840004, parentPid: worker.pid };
+  const snapshot = { bootedAt: new Date(Date.parse(startedAt) - 10_000).toISOString(), processes: [worker, nextWorker] };
+  let unavailable = false;
+  const ctx = setup({ platform: "win32", jobProcessSnapshot: async () => {
+    if (unavailable) throw new Error("暂时无法读取进程列表");
+    return snapshot;
+  } });
+  const first = await ctx.make();
+  let reopened;
+  try {
+    await first.create(projectId, { paperId: "paper_001", goal: "复现" });
+    await waitFor(async () => (await first.get(projectId, "exp_001")).experiment.agent === "idle");
+    const entry = await first.entry(projectId, "exp_001");
+    await first.stopAll();
+    const job = { id: "job_001", name: "old-run", cwd: ".", command: "python benchmark.py", note: "", log: ".ar/logs/job_001.log", startedAt, requestedAt: startedAt, finishedAt: new Date().toISOString(), status: "lost", exitCode: null, runnerPid: reference.runnerPid };
+    const file = join(entry.root, "jobs", `${job.id}.json`);
+    const statusFile = join(entry.root, "jobs", `${job.id}.status.json`);
+    await mkdir(join(entry.root, "jobs"), { recursive: true });
+    await writeFile(file, JSON.stringify(job));
+    await writeFile(statusFile, JSON.stringify(reference));
+
+    reopened = await ctx.make();
+    await reopened.recover([projectId]);
+    let current = (await reopened.get(projectId, "exp_001")).jobs[0];
+    assert.equal(current.status, "running");
+    assert.equal(current.monitorState, "detached");
+    assert.equal(current.finishedAt, undefined);
+    await assert.rejects(reopened.runCommand(projectId, "exp_001", { command: "powershell -File retry.ps1" }), /仍在运行或正在核对进程/);
+
+    const session = await reopened.entry(projectId, "exp_001");
+    const currentJob = session.jobs.get(job.id);
+    unavailable = true;
+    await reopened.serial(session, () => reopened.checkJob(session, currentJob));
+    assert.equal(currentJob.monitorState, "unknown");
+    unavailable = false;
+    snapshot.processes = [nextWorker];
+    await reopened.serial(session, () => reopened.checkJob(session, currentJob));
+    assert.equal(currentJob.monitorState, "detached");
+    assert.deepEqual(currentJob.recoveredProcesses.map(({ pid }) => pid), [nextWorker.pid]);
+
+    const turns = ctx.calls.length;
+    snapshot.processes = [];
+    await reopened.serial(session, () => reopened.checkJob(session, currentJob));
+    current = (await reopened.get(projectId, "exp_001")).jobs[0];
+    assert.equal(current.status, "lost");
+    assert.equal(current.exitCode, null);
+    assert.equal(current.monitorState, undefined);
+    assert.equal(ctx.calls.length, turns);
+    assert.ok((await reopened.get(projectId, "exp_001")).events.some(({ text }) => text?.includes("未收到退出码")));
+  } finally {
+    await first.stopAll();
+    await reopened?.stopAll();
+    await rm(ctx.root(), { recursive: true, force: true });
+  }
+});
+
+test("Windows 任务恢复排除重启、复用的旧 PID 和无工作进程的控制台", () => {
+  const startedAt = "2026-12-03T14:00:00Z";
+  const state = { pid: 41, runnerPid: 42, startedAt };
+  const conhost = { pid: 43, parentPid: 41, name: "conhost.exe", createdAt: "2026-12-03T14:00:01Z" };
+  const reusedShell = { pid: 41, parentPid: 44, name: "powershell.exe", createdAt: "2026-12-03T14:15:00Z" };
+  const unrelatedWorker = { pid: 45, parentPid: 41, name: "python.exe", createdAt: "2026-12-03T14:15:01Z" };
+  const originalWorker = { pid: 46, parentPid: 41, name: "python.exe", createdAt: "2026-12-03T14:00:02Z" };
+  const bootedAt = "2026-12-03T08:00:00Z";
+  assert.deepEqual(findWindowsJobProcesses({ bootedAt, processes: [conhost, reusedShell, unrelatedWorker] }, state).roots, []);
+  assert.deepEqual(findWindowsJobProcesses({ bootedAt, processes: [conhost, reusedShell, originalWorker] }, state).roots, [originalWorker]);
+  assert.deepEqual(findWindowsJobProcesses({ bootedAt: "2026-12-03T14:30:00Z", processes: [originalWorker] }, state).roots, []);
 });
 
 test("Windows 后台任务把 PowerShell 错误记录为失败", { skip: process.platform !== "win32" }, async () => {

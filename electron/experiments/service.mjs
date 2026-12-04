@@ -4,12 +4,14 @@
 import { execFile, spawn as spawnProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFile, copyFile, cp, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { safeError } from "../retry.mjs";
+import { describeTiming, isCodexNotice } from "../codex-sessions.mjs";
 import { environmentPrompt, environmentVariables } from "../environments/runtime.mjs";
 import { agentBrief, designedBrief, designedFirstTurnPrompt, executionPolicy, firstTurnPrompt, formatDuration, ideaMarkdown, initialDesignRecord, initialRecord, stagedBrief, userTurnPrompt, wakePrompt } from "./brief.mjs";
 import { applyRecordRequest, emptyRecord, initialStages, renderReproMarkdown, stageById, stageChecks, stageLabel, stagePrompt, stageTurnContext, verifyResult } from "./stages.mjs";
 import { WorkspaceGit } from "./git.mjs";
+import { findWindowsJobProcesses, windowsJobSnapshot } from "./job-processes.mjs";
 
 const experimentPattern = /^exp_\d{3,}$/;
 const jobPattern = /^job_\d{3,}$/;
@@ -217,9 +219,9 @@ function alive(pid) {
   catch (error) { return error.code === "EPERM"; }
 }
 
-async function defaultKillTree({ runnerPid, childPid }, platform) {
+async function defaultKillTree({ runnerPid, childPid, recovered = [] }, platform) {
   if (platform === "win32") {
-    for (const pid of [runnerPid, childPid]) {
+    for (const pid of [runnerPid, childPid, ...recovered]) {
       if (!pid) continue;
       await new Promise((done) => execFile("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true }, () => done()));
     }
@@ -266,9 +268,10 @@ export class ExperimentLab {
     projectRoot, loadPaper, runAgent, emit = () => {},
     spawn = spawnProcess, nodePath = process.execPath, platform = process.platform, env = process.env,
     killTree = defaultKillTree, pollMs = 3000, autoWakeLimit = 8, environments = null,
+    jobProcessSnapshot = windowsJobSnapshot, onJobMonitor = () => {},
     loadIdea = null, linkIdea = null, git = new WorkspaceGit({ env }),
   }) {
-    Object.assign(this, { projectRoot, loadPaper, runAgent, emit, spawn, nodePath, platform, env, killTree, pollMs, autoWakeLimit, environments, loadIdea, linkIdea, git });
+    Object.assign(this, { projectRoot, loadPaper, runAgent, emit, spawn, nodePath, platform, env, killTree, pollMs, autoWakeLimit, environments, jobProcessSnapshot, onJobMonitor, loadIdea, linkIdea, git });
     this.entries = new Map();
     this.timer = null;
     this.polling = null;
@@ -1005,6 +1008,7 @@ export class ExperimentLab {
             await this.saveExperiment(entry);
             if (waiting || reconnecting) await this.append(entry, { type: "system", conversationId: conversation.id, text });
           },
+          onWarning: (text) => this.codexNotice(entry, conversation, runtime, text),
           onThread: async (threadId) => {
             if ((threadId ?? null) === conversation.threadId) return;
             conversation.threadId = threadId ?? null;
@@ -1019,6 +1023,7 @@ export class ExperimentLab {
           },
         });
         finalMessage = str(result?.finalResponse, 100_000) || finalMessage;
+        if (result?.timing) await this.append(entry, { type: "system", conversationId: conversation.id, text: `本轮耗时：${describeTiming(result.timing)}` });
         conversation.inFlightNotices = [];
         conversation.pendingContinuation = null;
       } catch (error) {
@@ -1155,14 +1160,24 @@ export class ExperimentLab {
     } else if (item.type === "mcp_tool_call") {
       await this.append(entry, { type: "tool", conversationId: conversation.id, text: `调用工具：${str(item.server, 60)}.${str(item.tool, 80)}` });
     } else if (item.type === "error") {
-      await this.append(entry, { type: "error", conversationId: conversation.id, text: str(item.message, 2000) });
+      if (isCodexNotice(item.message)) await this.codexNotice(entry, conversation, runtime, item.message);
+      else await this.append(entry, { type: "error", conversationId: conversation.id, text: str(item.message, 2000) });
     }
     return false;
+  }
+
+  async codexNotice(entry, conversation, runtime, message) {
+    const text = str(message, 600);
+    runtime.codexNotices ??= new Set();
+    if (!text || runtime.codexNotices.has(text)) return;
+    runtime.codexNotices.add(text);
+    await this.append(entry, { type: "system", conversationId: conversation.id, text: `Codex 提示（不影响运行）：${text}` });
   }
 
   maybeWake(entry, conversation = this.conversation(entry)) {
     const runtime = this.conversationRuntime(entry, conversation);
     if (runtime.turn || conversation.pendingQuestion || this.stopping || entry.closed || runtime.suppressWake) return;
+    if ([...entry.jobs.values()].some((job) => job.status === "running" && job.monitorState && job.conversationId === conversation.id)) return;
     const { experiment } = entry;
     if (!conversation.notices.some((notice) => notice.wake)) return;
     const continuous = experiment.settings.continuous === true;
@@ -1586,13 +1601,17 @@ export class ExperimentLab {
       ...(origin === "user" ? { origin: "user", notify: notify === true } : {}),
       conversationId: conversation.id,
     };
+    const conflict = this.jobConflict(entry, job);
+    if (conflict && origin === "user") throw new Error(this.jobConflictMessage(conflict));
     await this.saveJob(entry, job);
     await this.append(entry, { type: "job", conversationId: conversation.id, jobId: id });
     const runtime = this.conversationRuntime(entry, conversation);
-    const held = job.origin !== "user" && this.holdsJobs(entry, conversation);
+    const stageHeld = job.origin !== "user" && this.holdsJobs(entry, conversation);
+    const held = stageHeld || !!conflict;
     if (held) { job.needsApproval = true; await this.saveJob(entry, job); }
     const autoRun = !held && !entry.experiment.settings.approveJobs && !conversation.pendingQuestion && !runtime.suppressWake;
-    if (held) await this.append(entry, { type: "system", conversationId: conversation.id, text: `训练计划还没有确认，后台任务 ${job.name} 需要你确认后才会运行。`, jobId: id });
+    if (conflict) await this.append(entry, { type: "system", conversationId: conversation.id, text: this.jobConflictMessage(conflict), jobId: id });
+    else if (stageHeld) await this.append(entry, { type: "system", conversationId: conversation.id, text: `训练计划还没有确认，后台任务 ${job.name} 需要你确认后才会运行。`, jobId: id });
     const overBudget = job.origin !== "user" && autoRun ? this.budgetExceeded(entry) : "";
     if (overBudget) {
       conversation.notices.push({ text: `预算已用完（${overBudget}），平台没有自动运行 ${job.name}（${id}）。研究者确认前不要再提交新的后台任务。`, wake: false });
@@ -1616,17 +1635,31 @@ export class ExperimentLab {
 
   statusPath(entry, job) { return join(entry.root, "jobs", `${job.id}.status.json`); }
 
+  jobProcesses(snapshot, status, job) {
+    return findWindowsJobProcesses(snapshot, { ...status, runnerPid: status.runnerPid ?? job.runnerPid, runnerName: basename(this.nodePath) }, job.recoveredProcesses);
+  }
+
+  jobConflict(entry, job) {
+    return [...entry.jobs.values()].find((other) => other.id !== job.id && other.status === "running"
+      && ((other.monitorState && other.conversationId === job.conversationId)
+        || (other.command === job.command && resolve(entry.workspace, other.cwd ?? ".") === resolve(entry.workspace, job.cwd))));
+  }
+
+  jobConflictMessage(job) { return `后台任务 ${job.name}（${job.id}）仍在运行或正在核对进程。请等它结束后再启动可能重复的任务。`; }
+
   async launchPendingJobs(entry) {
     for (const job of entry.jobs.values()) {
       const conversation = ensureConversations(entry.experiment).find((item) => item.id === job.conversationId) ?? this.conversation(entry);
       const runtime = this.conversationRuntime(entry, conversation);
       if (entry.experiment.settings.approveJobs !== false || conversation.pendingQuestion || runtime.suppressWake || this.stopping || entry.closed || this.budgetExceeded(entry)) continue;
       // 训练计划确认前提交的任务只能由研究者手动开始。
-      if (job.status === "pending" && !job.needsApproval) await this.launchJob(entry, job);
+      if (job.status === "pending" && !job.needsApproval && !this.jobConflict(entry, job)) await this.launchJob(entry, job);
     }
   }
 
   async launchJob(entry, job) {
+    const conflict = this.jobConflict(entry, job);
+    if (conflict) throw new Error(this.jobConflictMessage(conflict));
     const problem = await this.validateRequest(entry, job);
     if (problem) throw new Error(`无法运行后台任务：${problem}。`);
     const environmentLease = await this.environments?.acquire(entry.experiment.projectId, true);
@@ -1701,10 +1734,26 @@ export class ExperimentLab {
       } else if (action === "stop") {
         if (job.status !== "running") throw new Error("这个任务没有在运行。");
         const status = await readJson(this.statusPath(entry, job), null).catch(() => null);
+        if (status?.state === "finished") {
+          await this.finishJob(entry, job, status);
+          return clone(job);
+        }
+        let processes = { runnerPid: status?.runnerPid ?? job.runnerPid, childPid: status?.pid };
+        if (this.platform === "win32" && status?.state === "running") {
+          const snapshot = await this.jobProcessSnapshot();
+          const live = this.jobProcesses(snapshot, status, job);
+          processes = { runnerPid: live.runner ? processes.runnerPid : undefined, recovered: live.roots.map((item) => item.pid) };
+          await this.killTree(processes, this.platform);
+          const remaining = this.jobProcesses(await this.jobProcessSnapshot(), status, { ...job, recoveredProcesses: live.processes });
+          if (remaining.processes.length || remaining.runner) throw new Error("后台任务仍有进程在运行，请稍后再停止。");
+        } else {
+          await this.killTree(processes, this.platform).catch(() => {});
+        }
         Object.assign(job, { status: "stopped", finishedAt: now() });
+        delete job.monitorState;
+        delete job.recoveredProcesses;
         this.markStageCheck(entry, job, "failed");
         await this.saveJob(entry, job);
-        await this.killTree({ runnerPid: status?.runnerPid ?? job.runnerPid, childPid: status?.pid }, this.platform).catch(() => {});
         entry.environmentLeases?.get(job.id)?.release();
         entry.environmentLeases?.delete(job.id);
         conversation.notices.push({ text: `研究者停止了后台任务 ${job.name}（${job.id}），它没有正常结束。日志：${job.log}。`, wake: false });
@@ -1786,6 +1835,8 @@ export class ExperimentLab {
     if (this.polling) return this.polling;
     const polling = (async () => {
       let running = 0;
+      let processSnapshot;
+      const snapshot = () => processSnapshot ??= this.jobProcessSnapshot();
       for (const loading of [...this.entries.values()]) {
         if (this.stopping) break;
         const entry = await loading.catch(() => null);
@@ -1793,7 +1844,7 @@ export class ExperimentLab {
         for (const job of [...entry.jobs.values()]) {
           if (job.status !== "running") continue;
           running += 1;
-          await this.serial(entry, () => this.checkJob(entry, job)).catch(() => {});
+          await this.serial(entry, () => this.checkJob(entry, job, { snapshot })).catch(() => {});
         }
       }
       if (!running && this.timer) {
@@ -1806,18 +1857,56 @@ export class ExperimentLab {
     finally { if (this.polling === polling) this.polling = null; }
   }
 
-  async checkJob(entry, job) {
-    if (job.status !== "running") return;
+  async checkJob(entry, job, { recovering = false, snapshot = this.jobProcessSnapshot } = {}) {
+    const legacyLost = recovering && this.platform === "win32" && job.status === "lost";
+    if (job.status !== "running" && !legacyLost) return;
     const path = this.statusPath(entry, job);
     const status = await readJson(path, null).catch(() => null);
+    if (legacyLost && status?.state !== "running") return;
     if (status?.state === "finished") return this.finishJob(entry, job, status);
     await this.refreshLastLine(entry, job, true);
     const pid = status?.runnerPid ?? job.runnerPid;
     const age = Date.now() - Date.parse(job.startedAt ?? 0);
-    if ((!pid || !alive(pid)) && age > 15_000) {
-      const again = await readJson(path, null).catch(() => null);
-      return this.finishJob(entry, job, again?.state === "finished" ? again : { state: "lost" });
+    if (age <= 15_000) return;
+    const runnerAlive = Number.isInteger(pid) && pid > 0 && alive(pid);
+    if (runnerAlive && !job.monitorState && !recovering) return;
+    if (this.platform === "win32" && status?.state === "running") {
+      const processes = await snapshot().catch(() => null);
+      const live = processes && this.jobProcesses(processes, status, job);
+      if (!live) {
+        if (!legacyLost) await this.setJobMonitor(entry, job, "unknown", job.recoveredProcesses);
+        return;
+      }
+      if (live.runner || live.processes.length) {
+        await this.setJobMonitor(entry, job, live.runner ? undefined : "detached", live.runner ? undefined : live.processes);
+        return;
+      }
+    } else if (runnerAlive || (Number.isInteger(status?.pid) && status.pid > 0 && alive(status.pid))) {
+      if (!runnerAlive) await this.setJobMonitor(entry, job, "detached");
+      return;
     }
+    const again = await readJson(path, null).catch(() => null);
+    if (!legacyLost) return this.finishJob(entry, job, again?.state === "finished" ? again : { state: "lost" });
+  }
+
+  async setJobMonitor(entry, job, monitorState, recoveredProcesses) {
+    if (job.status === "running" && job.monitorState === monitorState
+      && JSON.stringify(job.recoveredProcesses) === JSON.stringify(recoveredProcesses)) return;
+    const restored = job.status === "lost";
+    if (restored || job.monitorState !== monitorState) this.onJobMonitor({ projectId: entry.projectId, experimentId: entry.experiment.id, jobId: job.id, state: monitorState ?? "running" });
+    Object.assign(job, { status: "running", exitCode: null, monitorState, recoveredProcesses });
+    if (restored) {
+      delete job.finishedAt;
+      this.markStageCheck(entry, job, "running");
+      const conversation = this.conversation(entry, job.conversationId);
+      const keepNotice = (notice) => !notice.text?.includes(`（${job.id}）的进程已经不在了`);
+      conversation.notices = (conversation.notices ?? []).filter(keepNotice);
+      conversation.inFlightNotices = (conversation.inFlightNotices ?? []).filter(keepNotice);
+      await this.saveExperiment(entry);
+      await this.append(entry, { type: "system", conversationId: job.conversationId, jobId: job.id, text: `已接回后台任务 ${job.name}（${job.id}）。应用会继续检查进程并读取日志。` });
+    }
+    await this.saveJob(entry, job);
+    this.ensurePolling();
   }
 
   async finishJob(entry, job, status) {
@@ -1825,13 +1914,16 @@ export class ExperimentLab {
     entry.environmentLeases?.get(job.id)?.release();
     entry.environmentLeases?.delete(job.id);
     const lost = status.state === "lost";
+    if (lost) this.onJobMonitor({ projectId: entry.projectId, experimentId: entry.experiment.id, jobId: job.id, state: "missing-exit-code" });
     job.exitCode = lost ? null : Number.isInteger(status.exitCode) ? status.exitCode : -1;
     job.status = lost ? "lost" : job.exitCode === 0 ? "done" : "failed";
+    delete job.monitorState;
+    delete job.recoveredProcesses;
     job.finishedAt = status.finishedAt ?? now();
     await this.refreshLastLine(entry, job, false);
     await this.saveJob(entry, job);
     const duration = job.startedAt ? formatDuration(Date.parse(job.finishedAt) - Date.parse(job.startedAt)) : "未知";
-    const outcome = lost ? "的进程已经不在了（可能电脑重启过），没有拿到退出码" : `结束：退出码 ${job.exitCode}，用时 ${duration}`;
+    const outcome = lost ? "的执行进程已结束，未收到退出码。请核对日志和结果文件后决定是否重跑" : `结束：退出码 ${job.exitCode}，用时 ${duration}`;
     const label = job.origin === "user" ? `你手动运行的命令（${job.id}）` : `后台任务 ${job.name}`;
     await this.append(entry, { type: "system", conversationId: job.conversationId, text: `${label}${outcome}。`, jobId: job.id });
     const log = await this.logTail(entry, job, 3000).catch(() => "");
@@ -1840,7 +1932,7 @@ export class ExperimentLab {
     const checkStage = this.markStageCheck(entry, job, job.status === "done" ? "passed" : "failed");
     conversation.notices.push({
       // 阶段检查通过时由阶段推进接管，不再为这个结果唤醒 agent。
-      wake: (job.origin !== "user" || job.notify === true) && !(checkStage && job.status === "done"),
+      wake: !lost && (job.origin !== "user" || job.notify === true) && !(checkStage && job.status === "done"),
       progress: job.status === "done",
       text: `${who}${outcome}。命令：${job.command}。完整日志：${job.log}。日志末尾：\n\`\`\`\n${log.trim() || "（日志为空）"}\n\`\`\``,
     });
@@ -1979,6 +2071,8 @@ export class ExperimentLab {
   // ---------- 生命周期 ----------
 
   async recover(projectIds) {
+    let processSnapshot;
+    const snapshot = () => processSnapshot ??= this.jobProcessSnapshot();
     for (const projectId of projectIds) {
       const names = await this.experimentNames(projectId);
       for (const name of names) {
@@ -1993,6 +2087,7 @@ export class ExperimentLab {
         });
         await this.serial(entry, async () => {
           const experiment = entry.experiment;
+          for (const job of entry.jobs.values()) await this.checkJob(entry, job, { recovering: true, snapshot });
           for (const conversation of ensureConversations(experiment)) {
             const runtime = this.conversationRuntime(entry, conversation);
             if (conversation.agent === "working" && !runtime.turn) {

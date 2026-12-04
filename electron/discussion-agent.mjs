@@ -5,6 +5,7 @@
 import { lstat, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { BASELINE_TAG, WorkspaceGit } from "./experiments/git.mjs";
+import { isCodexNotice } from "./codex-sessions.mjs";
 
 /** 工作区里留给 AutoResearch 的目录（提问通道等），恢复时保留，Git 也不记录。 */
 export const AGENT_DIR = ".ar";
@@ -63,6 +64,8 @@ export function activityFromEvent(event) {
       if (item.tool === "request_user_input") return { ...base, kind: "question", text: "向你提问" };
       return { ...base, kind: "tool", text: `调用工具：${clip(`${item.server ?? ""}.${item.tool ?? ""}`, 120)}`, failed: item.status === "failed" };
     case "error":
+      // 配置项废弃、模型元数据缺失这类提示不影响运行，不标成出错。
+      if (isCodexNotice(item.message)) return { ...base, kind: "notice", text: `Codex 提示：${clip(item.message, 200)}` };
       return { ...base, kind: "error", text: `出错：${clip(item.message, 200)}`, failed: true };
     default:
       return null;

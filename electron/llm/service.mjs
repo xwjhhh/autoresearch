@@ -22,7 +22,7 @@ export class LlmService {
    * @param {string} [deps.legacyKeyPath] 0.6.1 及以前的 api-key.bin
    * @param {{ available(): boolean, encrypt(text: string): Buffer, decrypt(data: Buffer): string }} deps.secrets
    * @param {() => Promise<object>} deps.readCodexStatus CC Switch / Codex 配置探测，返回 { ccswitch, codexSdk, runtime }
-   * @param {(messages: object[], options: object) => Promise<{ content: string }>} deps.runCodexOnce 用 Codex CLI 跑一次纯文本调用
+   * @param {(messages: object[], options: object) => Promise<{ content: string, runtime?: string }>} deps.runCodexOnce 用 Codex CLI 跑一次纯文本调用
    * @param {typeof fetch} [deps.fetchImpl]
    * @param {{ read(path: string, fallback: any): Promise<any>, write(path: string, value: any): Promise<void> }} [deps.store]
    *   设置文件的读写（应用里是带原子写入和备份恢复的 DataStore）；不传时直接读写文件。
@@ -260,7 +260,7 @@ export class LlmService {
     const connection = await this.connectionFor(options.selection ?? llm.active);
     if (connection.kind === "codex-cli") {
       const result = await this.runCodexOnce(messages, options);
-      return { content: result.content, source: connection.label };
+      return { content: result.content, source: result.runtime ? `${result.runtime} · ${connection.label}` : connection.label };
     }
     const files = options.attachments ?? [];
     let input = messages;

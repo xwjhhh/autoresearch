@@ -182,10 +182,11 @@ function JobPane({ api, projectId, experimentId, job, cache, busy, onJobAction, 
   };
   const openLog = () => void api.openExperimentPath(projectId, experimentId, job.log).catch((reason) => onError(cleanError(reason)));
 
-  const meta = job.status === "running" ? `已运行 ${elapsed(job.startedAt)}`
+  const meta = job.status === "running" ? job.monitorState === "detached" ? "执行进程仍在，监控已中断"
+    : job.monitorState === "unknown" ? "正在核对执行进程" : `已运行 ${elapsed(job.startedAt)}`
     : job.status === "done" || job.status === "failed" ? `退出码 ${job.exitCode ?? "未知"}，用时 ${elapsed(job.startedAt, job.finishedAt)}`
     : job.status === "stopped" ? `运行 ${elapsed(job.startedAt, job.finishedAt)} 后停止`
-    : job.status === "lost" ? "进程丢失，没有拿到退出码" : "";
+    : job.status === "lost" ? "执行进程已结束，退出码未知" : "";
 
   return <div className="term-pane">
     <div className="term-toolbar">

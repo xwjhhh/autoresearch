@@ -81,7 +81,21 @@ npm run dist:win
 
 ### Codex App Server
 
-「应用迭代」默认从本机已安装的 Codex 中选择支持 App Server stdio 的可执行文件。若机器上有多个版本，可在启动 AutoResearch 前将 `AUTORESEARCH_CODEX_PATH` 指向要用的原生 CLI 可执行文件。「迭代设置 → 迭代运行时」可切换至旧 SDK，两个运行时各自保存续接 ID。实验和论文 Agent 本版仍使用 SDK。
+「应用迭代」默认从本机已安装的 Codex 中选择支持 App Server stdio 的可执行文件。若机器上有多个版本，可在启动 AutoResearch 前将 `AUTORESEARCH_CODEX_PATH` 指向要用的原生 CLI 可执行文件。「迭代设置 → 迭代运行时」可切换至旧 SDK，两个运行时各自保存续接 ID。
+
+实验（论文复现、自主实验）和研究讨论的 agent 也改用 App Server：每个对话保留一个常驻的 Codex 进程，后续消息直接在已载入的会话里开始新一轮，不再每条消息重新启动 Codex、重读会话历史和重启提问工具。空闲 15 分钟后自动关闭，最多同时保留 8 个；进程意外退出或设置（模型、权限、环境）变化时下一条消息自动重开并续接原会话。每轮回复下方显示耗时，例如“准备 0.1 秒（复用常驻会话）· 模型首次响应 2.3 秒 · 共 18.4 秒”，便于区分慢在启动还是慢在模型。本机 Codex 不支持 App Server 时自动退回 SDK；也可以在启动前设置 `AUTORESEARCH_AGENT_RUNTIME=codex-sdk`（旧写法 `sdk`）优先使用 SDK。论文页的 Codex 也使用常驻会话；单次分析调用和应用迭代的答疑 Agent 需要整轮重试，固定使用 SDK。
+
+### Agent 运行时接口
+
+实验、研究讨论、论文 Codex、答疑 Agent 和单次分析都不直接调用 Codex，而是通过 `electron/agent-runtime/` 的统一接口跑 agent：
+
+- **请求**（`AgentTurnRequest`）：提示词和图片、工作目录、会话（`key` 复用常驻进程，`threadId` 续接）、模型（名称、思考强度、服务商）、权限（文件 `read-only` / `workspace` / `full`、是否联网、网页搜索 `off` / `cached` / `live`）、工具（额外的 MCP 服务、是否保留研究者自己的 MCP）、环境变量、时长和重试上限、中断信号。
+- **过程**：`onEvent` 收到统一格式的事件（`turn.started`、`item.started/updated/completed`、`turn.completed`，项的类型有 `agent_message`、`command_execution`、`file_change`、`web_search`、`mcp_tool_call` 等），`onThread` 收到会话 ID，`onNotice` 收到不影响运行的提示，`onRetry` 收到上游重试。
+- **结果**：`{ finalResponse, threadId, runtime, timing? }`。
+
+`agentRuntimes`（`registry.mjs`）登记可用的运行时，按 `AUTORESEARCH_AGENT_RUNTIME` 的偏好选第一个可用的，统一检查请求、写日志。现有实现：`codex-app-server`（常驻会话，优先）、`codex-sdk`（每轮启动 codex exec）；开发版可以用 `AUTORESEARCH_AGENT_RUNTIME=scripted` 换成不调用模型的脚本 agent 来演示界面。要接入别的 harness 或自己写的 agent 循环，实现 `contract.mjs` 里的 `AgentRuntime`（`id`、`label`、`capabilities`、`available()`、`runTurn()`，可选 `closeSession()`、`close()`、`status()`），在 `main.mjs` 里登记，并在测试里用 `contract-suite.mjs` 的 `defineRuntimeContract` 跑一遍契约测试。应用迭代的主 Agent 有自己的协议，暂时还没有接入这个接口。
+
+Codex 对配置的提示（例如 `config.toml` 里已经废弃的 `disable_response_storage`、中转服务的模型名找不到元数据）不再显示成红色错误卡，而是在对话里显示一次灰色提示，不影响运行。要彻底去掉前一条，删掉 `~/.codex/config.toml` 里的 `disable_response_storage` 一行即可。
 
 Agent 的输出和操作会显示在对话页。「停止」通过协议中断当前回合。Codex 发出的命令、文件改动、网络和附加权限请求由你在审批卡决定。命令和补丁可允许一次，附加权限可允许到当前回合结束。平台在迭代流程中独立检查验收冻结和合并批准。
 

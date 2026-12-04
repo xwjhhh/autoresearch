@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { BookOpen, Check, ChevronDown, CircleHelp, FileText, FlaskConical, FolderOpen, Globe, Lightbulb, LoaderCircle, MessageSquareText, Pencil, Plus, RotateCcw, Search, Sparkles, Square, StickyNote, Terminal, Trash2, CircleAlert, Wrench, X } from "lucide-react";
+import { BookOpen, Check, ChevronDown, CircleHelp, FileText, FlaskConical, FolderOpen, Globe, Info, Lightbulb, LoaderCircle, MessageSquareText, Pencil, Plus, RotateCcw, Search, Sparkles, Square, StickyNote, Terminal, Trash2, CircleAlert, Wrench, X } from "lucide-react";
 import type { AgentActivityStep, DesktopBridge, Discussion, DiscussionAgentState, DiscussionWorkspaceStatus, EvidenceSource, Message, Paper, Project } from "../../types";
 import { formatDate } from "../../uiText";
 import { Markdown } from "../../components/markdown.jsx";
@@ -17,6 +17,7 @@ const activityIcon = (kind: AgentActivityStep["kind"]) => {
   if (kind === "file") return <FileText size={size} />;
   if (kind === "question") return <CircleHelp size={size} />;
   if (kind === "error") return <CircleAlert size={size} />;
+  if (kind === "notice") return <Info size={size} />;
   return <Wrench size={size} />;
 };
 
@@ -246,7 +247,7 @@ export function DiscussionView({ project, activeId, onSelect, question, setQuest
               <div className="ds-bubble"><ChatAttachments files={message.attachments} api={api} />{message.content}</div>
             </article>
             : <article className="ds-msg ds-msg--assistant" key={message.id}>
-              <header><span className="ds-avatar" aria-hidden="true"><Sparkles size={11} /></span><strong>研究助手</strong><time>{timeOf(message.createdAt)}</time>{message.scope && legacyScopeLabel[message.scope] && <span className="ds-scope-tag">{legacyScopeLabel[message.scope]}</span>}{message.failed && <span className="ds-scope-tag ds-scope-tag--failed">未完成</span>}</header>
+              <header><span className="ds-avatar" aria-hidden="true"><Sparkles size={11} /></span><strong>研究助手</strong><time>{timeOf(message.createdAt)}</time>{message.scope && legacyScopeLabel[message.scope] && <span className="ds-scope-tag">{legacyScopeLabel[message.scope]}</span>}{message.failed && <span className="ds-scope-tag ds-scope-tag--failed">未完成</span>}{message.timing && <small className="ds-timing" title="本轮耗时">{message.timing}</small>}</header>
               <div className={`ds-answer ds-markdown ${message.failed ? "is-failed" : ""}`}><Markdown source={message.content} renderCitation={cite(message.sources ?? [])} links /></div>
               {(message.activity?.length || message.workspace?.total) ? <div className="ds-trace">
                 {message.activity?.length ? <details><summary><Globe size={11} />过程 {message.activity.length} 步</summary><ActivityList steps={message.activity} /></details> : null}

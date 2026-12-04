@@ -79,12 +79,14 @@ export interface ProjectEnvironmentSnapshot {
   request: EnvironmentUpdateRequest | null;
   history: EnvironmentHistory[];
   locked: boolean;
+  bindingLocked: boolean;
   availableEnvironments: Array<{ name: string; prefix: string; base: boolean }>;
 }
 
 export interface ProjectEnvironmentController {
   demo?: boolean;
   locked?: boolean;
+  bindingLocked?: boolean;
   availableEnvironments?: Array<{ name: string; prefix: string; base: boolean }>;
   projectTitle: string;
   suggestedName: string;

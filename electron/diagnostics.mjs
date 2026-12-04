@@ -11,7 +11,10 @@ import { redactText, sanitize } from "./app-log.mjs";
  * 一眼就能看出正在运行的程序有没有包含某个补丁（例如改了源码却还在用旧安装包）。
  */
 export const FEATURES = [
+  { id: "detached-job-recovery", label: "重开应用后识别仍在运行的后台实验进程" },
+  { id: "shared-conda-environment", label: "多个课题可绑定同一个 Conda 环境" },
   { id: "staged-reproduction", label: "七阶段论文复现与结构化复现记录" },
+  { id: "agent-runtime", label: "统一 Agent 运行时、常驻 Codex 与 SDK 回退" },
   { id: "agent-turn-logging", label: "记录研究 Agent 的每轮耗时与运行状态" },
   { id: "hidden-sdk-window", label: "Windows 上通过 Codex SDK 启动时隐藏命令行窗口" },
   { id: "data-store", label: "课题数据原子写入、自动备份恢复和数据版本保护" },
