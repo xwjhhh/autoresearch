@@ -1878,6 +1878,8 @@ function registerHandlers() {
     "experiment:record": ({ projectId, experimentId, text }) => experiments.saveRecord(projectId, experimentId, text),
     "experiment:stage": ({ projectId, experimentId, stageId, action, text }) => experiments.stageAction(projectId, experimentId, stageId, action, text),
     "experiment:files": ({ projectId, experimentId }) => experiments.listFiles(projectId, experimentId),
+    "experiment:sample-artifacts": ({ projectId, experimentId }) => experiments.sampleArtifacts(projectId, experimentId),
+    "experiment:sample-artifact": ({ projectId, experimentId, path, selection }) => experiments.sampleArtifact(projectId, experimentId, path, selection),
     "experiment:diff": ({ projectId, experimentId }) => experiments.diff(projectId, experimentId),
     "experiment:loop": ({ projectId, experimentId, action, input }) => experiments.loopAction(projectId, experimentId, action, input),
     "experiment:dir": ({ projectId, experimentId, path }) => experiments.listDirectory(projectId, experimentId, path ?? ""),

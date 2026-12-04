@@ -1,6 +1,6 @@
 import { Fragment, useState } from "react";
 import { Check, Circle, CircleDot, Hand, LoaderCircle, MessageSquarePlus, Play, Plus, RotateCcw, SkipForward } from "lucide-react";
-import type { Experiment, ExperimentConversation, ReproRecord, ReproStageAction, ReproStageId, ReproStageState, ReproTarget } from "../../types";
+import type { Experiment, ExperimentConversation, ExperimentJob, ReproRecord, ReproStageAction, ReproStageId, ReproStageState, ReproTarget } from "../../types";
 
 /** 和 electron/experiments/stages.mjs 的阶段定义一致，界面只用标题和一句话目标。 */
 export const reproStages: Array<{ id: ReproStageId; title: string; goal: string }> = [
@@ -75,12 +75,14 @@ const formCopy: Record<FormMode, { label: string; placeholder: string; submit: s
 };
 
 /** 当前会话所属阶段的说明、完成条件和操作。 */
-export function StageHeader({ experiment, conversation, repro, busy, onAction }: {
+export function StageHeader({ experiment, conversation, repro, jobs, busy, onAction, onShowJob }: {
   experiment: Experiment;
   conversation: ExperimentConversation;
   repro: ReproRecord | null | undefined;
+  jobs: ExperimentJob[];
   busy: boolean;
   onAction: (stageId: ReproStageId, action: ReproStageAction, text?: string) => Promise<boolean>;
+  onShowJob: (job: ExperimentJob) => void;
 }) {
   const [mode, setMode] = useState<FormMode | null>(null);
   const [text, setText] = useState("");
@@ -90,17 +92,20 @@ export function StageHeader({ experiment, conversation, repro, busy, onAction }:
   const planReview = item.id === "train" && item.status === "review" && !item.planApprovedAt;
   const canSkip = item.id !== "target" && item.id !== "report" && item.status !== "done" && item.status !== "skipped";
   const working = conversation.agent === "working";
+  const reportReview = item.id === "report" && item.status === "review";
+  const unfinishedJobs = reportReview ? jobs.filter((job) => job.status === "pending" || job.status === "running") : [];
+  const reportBlocked = reportReview && (working || unfinishedJobs.length > 0 || item.checks.some((check) => !check.ok));
   const summary = repro?.stages[item.id]?.summary;
   const open = (next: FormMode) => { setMode(next); setText(""); };
   const submit = async () => {
-    if (!mode || (formCopy[mode].required && !text.trim())) return;
+    if (!mode || (mode === "confirm" && reportBlocked) || (formCopy[mode].required && !text.trim())) return;
     const action: ReproStageAction = mode;
     if (await onAction(item.id, action, text.trim())) setMode(null);
   };
   return <section className={`exp-stage-head exp-stage-head--${item.status}`} aria-label={`第 ${meta.index} 阶段 ${meta.title}`}>
     <div className="exp-stage-head-top">
       <strong>第 {meta.index} 阶段 · {meta.title}</strong>
-      <span className={`exp-pill exp-pill--${item.status === "review" ? "amber" : item.status === "done" ? "green" : item.status === "active" ? "blue" : "gray"}`}>{planReview ? "训练计划等你确认" : statusLabel[item.status]}</span>
+      <span className={`exp-pill exp-pill--${item.status === "review" ? "amber" : item.status === "done" ? "green" : item.status === "active" ? "blue" : "gray"}`}>{planReview ? "训练计划等你确认" : reportBlocked ? "验收前待处理" : statusLabel[item.status]}</span>
       <span className="exp-stage-goal">{meta.goal}</span>
     </div>
     {item.checks.length > 0 && <ul className="exp-stage-checks" aria-label="完成条件">
@@ -109,6 +114,13 @@ export function StageHeader({ experiment, conversation, repro, busy, onAction }:
     </ul>}
     {planReview && repro?.plan && <p className="exp-stage-text"><span>训练计划</span>{repro.plan.summary}</p>}
     {item.status === "review" && !planReview && summary && <p className="exp-stage-text"><span>阶段摘要</span>{summary}</p>}
+    {unfinishedJobs.length > 0 && <div className="exp-stage-blockers">
+      <strong>验收前需处理的后台任务</strong>
+      <ul>{unfinishedJobs.map((job) => <li key={job.id}>
+        <button type="button" className="exp-link" onClick={() => onShowJob(job)}>{job.id} · {job.name}</button>
+        <span>{job.status === "pending" ? "待确认" : "运行中"}</span>
+      </li>)}</ul>
+    </div>}
     {item.status === "skipped" && <p className="exp-stage-text"><span>跳过原因</span>{repro?.stages[item.id]?.skipReason || item.reason}</p>}
     {mode ? <div className="exp-stage-form">
       <label>{formCopy[mode].label}
@@ -116,13 +128,13 @@ export function StageHeader({ experiment, conversation, repro, busy, onAction }:
       </label>
       <div className="exp-stage-actions">
         <button type="button" className="button button--small" onClick={() => setMode(null)}>取消</button>
-        <button type="button" className={`button button--small ${mode === "confirm" ? "button--primary" : ""}`} disabled={busy || (formCopy[mode].required && !text.trim())} onClick={() => void submit()}>{busy && <LoaderCircle className="spin" size={12} />}{formCopy[mode].submit}</button>
+        <button type="button" className={`button button--small ${mode === "confirm" ? "button--primary" : ""}`} disabled={busy || (mode === "confirm" && reportBlocked) || (formCopy[mode].required && !text.trim())} onClick={() => void submit()}>{busy && <LoaderCircle className="spin" size={12} />}{formCopy[mode].submit}</button>
       </div>
     </div> : <div className="exp-stage-actions">
       {item.status === "review" && <>
-        <span className="exp-stage-hint">{planReview ? "确认后 agent 开始完整训练；确认前它提交的后台任务都要你逐个确认。" : item.id === "report" ? "确认后整个复现结束。" : "确认后自动进入下一阶段。"}</span>
+        <span className="exp-stage-hint">{planReview ? "确认后 agent 开始完整训练；确认前它提交的后台任务都要你逐个确认。" : reportReview ? "验收前核对结果证据和偏差。发现问题可以退回修改。" : "确认后自动进入下一阶段。"}</span>
         <button type="button" className="button button--small" disabled={busy || working} onClick={() => open("revise")}><RotateCcw size={12} />退回修改</button>
-        <button type="button" className="button button--small button--primary" disabled={busy} onClick={() => open("confirm")}><Check size={12} />{planReview ? "确认计划" : item.id === "report" ? "验收" : "确认完成"}</button>
+        <button type="button" className="button button--small button--primary" disabled={busy || reportBlocked} onClick={() => open("confirm")}><Check size={12} />{planReview ? "确认计划" : item.id === "report" ? "验收" : "确认完成"}</button>
       </>}
       {item.status !== "review" && <span className="exp-stage-hint">{item.status === "active" ? (working ? "agent 正在做这个阶段。" : "agent 做完后会提交完成，平台核对条件后推进。") : ""}</span>}
       <button type="button" className="button button--small" disabled={busy} onClick={() => open("note")}><MessageSquarePlus size={12} />备注</button>

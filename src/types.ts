@@ -343,6 +343,7 @@ export interface Experiment {
   paperTitle: string;
   goal: string;
   code: string;
+  continuedFrom?: { id: string; title: string };
   settings: ExperimentSettings;
   threadId: string | null;
   agent: "idle" | "working" | "waiting";
@@ -623,6 +624,13 @@ export interface ExperimentFilePreview {
   text: string;
 }
 
+export interface ExperimentSampleArtifact { path: string; label: string; dataset: string }
+export interface ExperimentSample { id: string; reward: number | null; success: boolean | null; seconds: number | null }
+export interface ExperimentSampleRun { id: string; label: string; model: string; samples: ExperimentSample[] }
+export interface ExperimentSampleStep { number: number | null; input: string; actionType: string; action: string; observation: string }
+export interface ExperimentSampleTrace { runId: string; totalSteps: number; steps: ExperimentSampleStep[] }
+export interface ExperimentSampleSelection { sampleId: string; runIds: string[] }
+
 export interface WorkspaceSnapshot {
   projects: Project[];
   workspacePath: string;
@@ -734,7 +742,7 @@ export interface DesktopBridge {
   listExperiments(projectId: string): Promise<ExperimentSummary[]>;
   getExperiment(projectId: string, experimentId: string): Promise<ExperimentSnapshot>;
   createExperiment(projectId: string, input:
-    | { kind?: "reproduction"; paperId: string; goal: string; code?: string; title?: string; mode?: "goal" | "staged" | "free"; settings?: Partial<ExperimentSettings> }
+    | { kind?: "reproduction"; paperId: string; goal: string; code?: string; title?: string; mode?: "goal" | "staged" | "free"; sourceExperimentId?: string; settings?: Partial<ExperimentSettings> }
     | { kind: "designed"; ideaId: string; baselineId?: string | null; paperIds?: string[]; goal?: string; title?: string; settings?: Partial<ExperimentSettings> }): Promise<ExperimentSnapshot>;
   createExperimentConversation(projectId: string, experimentId: string, title?: string): Promise<ExperimentConversation>;
   renameExperimentConversation(projectId: string, experimentId: string, conversationId: string, title: string): Promise<ExperimentConversation>;
@@ -755,6 +763,9 @@ export interface DesktopBridge {
   saveExperimentRecord(projectId: string, experimentId: string, text: string): Promise<string>;
   experimentStageAction(projectId: string, experimentId: string, stageId: ReproStageId, action: ReproStageAction, text?: string): Promise<Experiment>;
   listExperimentFiles(projectId: string, experimentId: string): Promise<ExperimentFileNode[]>;
+  listExperimentSampleArtifacts(projectId: string, experimentId: string): Promise<ExperimentSampleArtifact[]>;
+  readExperimentSampleArtifact(projectId: string, experimentId: string, path: string): Promise<{ runs: ExperimentSampleRun[] }>;
+  readExperimentSampleArtifact(projectId: string, experimentId: string, path: string, selection: ExperimentSampleSelection): Promise<{ traces: ExperimentSampleTrace[] }>;
   readExperimentDiff(projectId: string, experimentId: string): Promise<ExperimentDiff>;
   openExperimentPath(projectId: string, experimentId: string, path?: string): Promise<boolean>;
   experimentLoopAction(projectId: string, experimentId: string, action: GoalLoopAction, input?: { objective: string; doneWhen: string; askWhen: string }): Promise<Experiment>;

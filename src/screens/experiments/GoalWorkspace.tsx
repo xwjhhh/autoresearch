@@ -1,11 +1,10 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Check, CircleAlert, Copy, CornerLeftUp, FileText, Folder, FolderOpen, FolderPlus, LoaderCircle, Pause, Pencil, Play, Plus, RefreshCw, Search, Terminal, Trash2 } from "lucide-react";
+import { Check, CircleAlert, Copy, CornerLeftUp, FileText, Folder, FolderOpen, FolderPlus, LoaderCircle, Pause, Pencil, Play, Plus, RefreshCw, Search, Terminal, Trash2, X } from "lucide-react";
 import type { DesktopBridge, Experiment, ExperimentConversation, ExperimentDirectory, ExperimentFilePreview, ExperimentJob, ExperimentSnapshot, GoalLoop, GoalLoopAction, ReproRecord, ReproResult, ReproStageId, ReproTarget } from "../../types";
 import { Markdown } from "../../components/markdown.jsx";
 import "./goal.css";
 
-/** 目标模式的实验页：进展、Agent 循环、结果、文件四页，右侧是“需要你处理”、目标和运行中的任务。 */
-export type GoalTab = "progress" | "loop" | "results" | "files";
+export type GoalTab = "progress" | "loop" | "samples" | "results" | "files";
 
 export const goalStages: Array<{ id: ReproStageId; title: string }> = [
   { id: "target", title: "定目标" },
@@ -118,7 +117,7 @@ export function resultRows(repro?: ReproRecord | null): ResultRow[] {
 // ---------- 标签页 ----------
 
 export function GoalTabs({ tab, onTab }: { tab: GoalTab; onTab: (tab: GoalTab) => void }) {
-  const tabs: Array<[GoalTab, string]> = [["progress", "进展"], ["loop", "Agent 循环"], ["results", "结果"], ["files", "文件"]];
+  const tabs: Array<[GoalTab, string]> = [["progress", "进展"], ["loop", "Agent 循环"], ["samples", "样本"], ["results", "结果"], ["files", "文件"]];
   return <nav className="goal-tabs" role="tablist" aria-label="实验视图">
     {tabs.map(([id, label]) => <button key={id} type="button" role="tab" aria-selected={tab === id} className={tab === id ? "is-active" : ""} onClick={() => onTab(id)}>{label}</button>)}
   </nav>;
@@ -509,14 +508,17 @@ export function goalInbox({ experiment, jobs, onLoop, onAnswer, onJob, onOpenLoo
   return items;
 }
 
-export function GoalAside({ snapshot, inbox, onShowJob }: { snapshot: ExperimentSnapshot; inbox: InboxItem[]; onShowJob: (jobId: string) => void }) {
+export function GoalAside({ snapshot, inbox, onShowJob, onClose, jobHistory }: { snapshot: ExperimentSnapshot; inbox: InboxItem[]; onShowJob: (jobId: string) => void; onClose: () => void; jobHistory: ReactNode }) {
   const rows = resultRows(snapshot.repro);
   const running = snapshot.jobs.filter((job) => job.status === "running");
   const groups: Array<["复现" | "变体", ResultRow[]]> = [["复现", rows.filter((row) => row.kind === "复现")], ["变体", rows.filter((row) => row.kind === "变体")]];
-  return <aside className="exp-panel goal-aside" aria-label="需要你处理和目标">
+  return <aside id="experiment-inbox" className="exp-panel goal-aside" aria-label="需要你处理和目标">
     <div className="goal-aside-body">
       <section aria-label="需要你处理">
-        <h3>需要你处理{inbox.length > 0 && <span className="goal-count">{inbox.length}</span>}</h3>
+        <div className="exp-repro-inbox-head">
+          <h3>需要你处理{inbox.length > 0 && <span className="goal-count">{inbox.length}</span>}</h3>
+          <button type="button" className="button button--small" aria-label="关闭待处理侧栏" onClick={onClose}><X size={13} /></button>
+        </div>
         {!inbox.length ? <p className="exp-muted">没有需要你处理的事。</p> : <ul className="goal-inbox">
           {inbox.map((item) => <li key={item.id}>
             <small>{item.kind}</small>
@@ -528,7 +530,7 @@ export function GoalAside({ snapshot, inbox, onShowJob }: { snapshot: Experiment
       </section>
       <section aria-label="目标">
         <h3>目标</h3>
-        {!rows.length ? <p className="exp-muted">还没有登记目标数字。</p> : groups.filter(([, items]) => items.length).map(([kind, items]) => <div key={kind} className="goal-targets">
+        {!rows.length ? <p className="exp-muted">{snapshot.experiment.goal || "还没有登记目标数字。"}</p> : groups.filter(([, items]) => items.length).map(([kind, items]) => <div key={kind} className="goal-targets">
           <small>{kind}</small>
           {items.map((row) => <div key={row.target.id} className="goal-target" title={row.target.where}>
             <span><strong>{row.target.id}</strong> {row.subject}<em>{row.target.name}</em></span>
@@ -544,6 +546,7 @@ export function GoalAside({ snapshot, inbox, onShowJob }: { snapshot: Experiment
           {job.monitorState && <small className="is-amber"><CircleAlert size={11} />正在核对执行进程</small>}
         </button>)}
       </section>
+      <details className="exp-job-history"><summary>后台任务记录（{snapshot.jobs.length}）</summary>{jobHistory}</details>
     </div>
   </aside>;
 }

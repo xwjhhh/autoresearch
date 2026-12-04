@@ -13,6 +13,7 @@ import { applyRecordRequest, emptyRecord, initialStages, renderReproMarkdown, st
 import { applyLoopRequest, auditGoal, clarifyPrompt, continuationPrompt, goalBrief, goalStageView, initialLoop, loopCommands, loopContext, normalizeLoop, pushRound } from "./loop.mjs";
 import { WorkspaceGit } from "./git.mjs";
 import { findWindowsJobProcesses, windowsJobSnapshot } from "./job-processes.mjs";
+import { listSampleArtifacts, readSampleArtifact } from "./samples.mjs";
 import { windowsJobBatch, windowsJobFile, windowsJobLaunch, windowsJobScript } from "./windows-job.mjs";
 import { closeSync, openSync, writeSync } from "node:fs";
 
@@ -650,6 +651,14 @@ export class ExperimentLab {
     if (!paperPattern.test(paperId)) throw new Error("请选择一篇论文。");
     const goal = str(input.goal, 4000);
     if (!goal) throw new Error("请写下这个实验要做什么。");
+    const goalMode = input.mode === "goal";
+    const sourceRoot = input.sourceExperimentId ? await this.resolveRoot(projectId, input.sourceExperimentId) : null;
+    const sourceExperiment = sourceRoot ? await readJson(join(sourceRoot, "experiment.json"), null) : null;
+    if (sourceRoot && !sourceExperiment) throw new Error("找不到续做来源实验。");
+    const source = sourceExperiment ? { experiment: sourceExperiment, root: sourceRoot, workspace: join(sourceRoot, "workspace") } : null;
+    if (source && (!goalMode || this.isDesigned(source) || this.isGoal(source) || source.experiment.paperId !== paperId)) {
+      throw new Error("请选择同一篇论文的旧复现实验作为续做来源。");
+    }
     const paper = await this.loadPaper(projectId, paperId);
     const base = this.base(projectId);
     const names = await this.experimentNames(projectId);
@@ -664,13 +673,10 @@ export class ExperimentLab {
       mkdir(join(workspace, ".ar", "logs"), { recursive: true }),
       mkdir(join(root, "jobs"), { recursive: true }),
     ]);
-    const title = str(input.title, 80) || `${shortTitle(paper.title)} 复现`;
+    const title = str(input.title, 80) || `${shortTitle(paper.title)} ${source ? "目标续做" : "复现"}`;
     await writeFile(join(workspace, "paper", "paper.md"), paperMarkdown(paper.title, paper.chunks), "utf8");
     if (paper.pdfPath) await copyFile(paper.pdfPath, join(workspace, "paper", "original.pdf")).catch(() => {});
     if (str(paper.analysisScript, 10)) await writeFile(join(workspace, "paper", "analysis.md"), paper.analysisScript, "utf8");
-    // 新的论文复现默认分阶段；mode: "free" 保留原来的单会话方式。
-    // mode: "goal" 是新的目标模式：一个实验 agent 按研究者确认的目标循环执行，七个阶段只用于归档。
-    const goalMode = input.mode === "goal";
     const staged = !goalMode && input.mode !== "free";
     await writeFile(join(workspace, "AGENTS.md"), goalMode ? goalBrief({ platform: this.platform }) : staged ? stagedBrief({ platform: this.platform }) : agentBrief({ platform: this.platform }), "utf8");
     if (!staged && !goalMode) await writeFile(join(workspace, "REPRO.md"), initialRecord({ title, goal }), "utf8");
@@ -682,6 +688,7 @@ export class ExperimentLab {
     if (stages) Object.assign(stages.items[0], { status: "active", conversationId: initialConversation.id, startedAt: createdAt });
     const experiment = {
       id, projectId, kind: "reproduction", title, paperId: paper.id, paperTitle: paper.title, goal, code: str(input.code, 1000),
+      ...(source ? { continuedFrom: { id: source.experiment.id, title: source.experiment.title } } : {}),
       ...(stages ? { stages } : {}),
       ...(goalMode ? { mode: "goal", loop: initialLoop() } : {}),
       settings: { network: input.settings?.network !== false, approveJobs: input.settings?.approveJobs === true, continuous: input.settings?.continuous !== false },
@@ -693,8 +700,9 @@ export class ExperimentLab {
     await this.append(entry, { type: "user", conversationId: initialConversation.id, text: goal });
     if (goalMode) {
       await this.saveRepro(entry, false);
-      await this.append(entry, { type: "system", conversationId: initialConversation.id, text: "实验 agent 先读论文和代码，把目标问清楚。" });
-      this.startTurn(entry, this.conversation(entry), clarifyPrompt(entry.experiment), [], { trigger: "开始" });
+      const opening = source ? `接续 ${source.experiment.title}（${source.experiment.id}）。实验 agent 先核对已有证据，再和你确认目标。` : "实验 agent 先读论文和代码，把目标问清楚。";
+      await this.append(entry, { type: "system", conversationId: initialConversation.id, text: opening });
+      this.startTurn(entry, this.conversation(entry), clarifyPrompt(entry.experiment, source?.workspace), [], { trigger: source ? "接续旧实验" : "开始" });
     } else if (staged) {
       await this.saveRepro(entry, false);
       this.refreshChecks(entry);
@@ -1561,14 +1569,16 @@ export class ExperimentLab {
   }
 
   /** agent 提交完成（或检查任务通过）后核对完成条件，满足就推进或等研究者确认。 */
+  async hasReproduceScript(entry) {
+    const exists = async (name) => (await stat(join(entry.workspace, name)).catch(() => null))?.isFile() ?? false;
+    return await exists("reproduce.sh") || await exists("reproduce.ps1");
+  }
+
   async evaluateStage(entry, stageId, { notify = false } = {}) {
     const item = this.stageItem(entry, stageId);
     if (!item || item.status !== "active") return false;
     const stage = stageById.get(stageId);
-    if (stageId === "report") {
-      const exists = async (name) => (await stat(join(entry.workspace, name)).catch(() => null))?.isFile() ?? false;
-      item.reproduceScript = await exists("reproduce.sh") || await exists("reproduce.ps1");
-    }
+    if (stageId === "report") item.reproduceScript = await this.hasReproduceScript(entry);
     this.refreshChecks(entry);
     const missing = item.checks.filter((check) => !check.ok).map((check) => check.label);
     const conversation = this.stageConversation(entry, stageId) ?? this.conversation(entry);
@@ -1663,6 +1673,20 @@ export class ExperimentLab {
         await this.saveExperiment(entry);
       } else if (action === "confirm") {
         if (item.status !== "review") throw new Error("这个阶段没有在等你确认。");
+        if (stageId === "report") {
+          if (runtime?.turn) throw new Error("归档 agent 还在工作，请等这一轮结束。");
+          const unfinished = [...entry.jobs.values()].filter((job) => job.status === "pending" || job.status === "running");
+          if (unfinished.length) throw new Error(`验收前请处理未结束的后台任务：${unfinished.map((job) => job.id).join("、")}。`);
+          item.reproduceScript = await this.hasReproduceScript(entry);
+          const missing = stageChecks(stageId, record, item).filter((check) => !check.ok).map((check) => check.label);
+          if (missing.length) throw new Error(`验收条件尚未满足：${missing.join("；")}。`);
+          for (const target of record.targets) {
+            const result = record.results.findLast((candidate) => candidate.target === target.id && candidate.verified);
+            if (!result) continue;
+            const check = await verifyResult(result, { workspace: entry.workspace, job: entry.jobs.get(result.job) });
+            if (!check.verified) throw new Error(`${target.id} 的验收证据需要重新核对：${check.problems.join("；")}。`);
+          }
+        }
         if (stage.gate === "plan" && !item.planApprovedAt) {
           Object.assign(item, { status: "active", planApprovedAt: now() });
           this.refreshChecks(entry);
@@ -2310,6 +2334,16 @@ export class ExperimentLab {
     const job = entry.jobs.get(jobId);
     if (!job) throw new Error("任务不存在。");
     return this.logTail(entry, job, 20_000);
+  }
+
+  async sampleArtifacts(projectId, id) {
+    const entry = await this.entry(projectId, id);
+    return listSampleArtifacts(entry.workspace);
+  }
+
+  async sampleArtifact(projectId, id, path, selection) {
+    const target = await this.resolvePath(projectId, id, path);
+    return readSampleArtifact(target, selection);
   }
 
   // ---------- 文件 ----------

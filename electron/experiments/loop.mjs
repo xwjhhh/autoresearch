@@ -158,11 +158,15 @@ export function loopContext({ loop, record, audit = auditGoal(record), runningJo
 }
 
 /** 新实验的第一轮：只把目标问清楚。 */
-export function clarifyPrompt(experiment) {
+export function clarifyPrompt(experiment, sourceWorkspace) {
   return [
     `新实验：${experiment.title}`,
     `论文：${experiment.paperTitle}（${experiment.paperId}）。全文在 paper/paper.md，原 PDF 在 paper/original.pdf。`,
     `代码：${experiment.code || "研究者没有提供，按论文里的链接找。"}`,
+    ...(sourceWorkspace ? [
+      `接续实验：${experiment.continuedFrom.id}。来源工作区：${sourceWorkspace}`,
+      "只读核查来源工作区的 REPRO.md、结果文件和证据路径。保留论文复现、离线复算和替换配置的区别。把待解决的问题列入新目标，结果登记须关联新实验中实际执行的核验任务。",
+    ] : []),
     "研究者的原话：",
     experiment.goal,
     "",

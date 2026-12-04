@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ChevronRight, CircleAlert, FileText, Folder, FolderOpen, Lightbulb, LoaderCircle, Pencil, Play, Plus, RefreshCw, Sparkles, Square, Terminal } from "lucide-react";
+import { ChevronRight, CircleAlert, FileText, Folder, FolderOpen, Lightbulb, LoaderCircle, Pencil, Play, Plus, RefreshCw, Settings, Sparkles, Square, Terminal } from "lucide-react";
 import { ChatAttachments, ChatComposer } from "../../components/ChatComposer";
 import type { ChatAttachment } from "../../types";
 import type { DesktopBridge, GoalLoopAction, ReproStageAction, ReproStageId, Experiment, ExperimentConversation, ExperimentEvent, Idea, IdeaStatus, ExperimentFileNode, ExperimentJob, ExperimentJobStatus, ExperimentSettings, ExperimentSnapshot, ExperimentSummary, ExperimentUpdate, Paper, Project } from "../../types";
@@ -12,6 +12,7 @@ import { DesignedExperimentModal, IdeaDetail, IdeaEditorModal, type DesignedExpe
 import { DiffTab } from "./DiffTab";
 import { ReproRecordView, StageBar, StageHeader } from "./StagePanel";
 import { GoalAside, GoalFiles, GoalLoopView, GoalProgress, GoalResults, GoalTabs, goalInbox, isGoalExperiment, loopStatusLabel, stageName, type GoalTab } from "./GoalWorkspace";
+import { ExperimentSamples } from "./ExperimentSamples";
 import "./screen.css";
 
 type PanelTab = "record" | "diff" | "jobs" | "files";
@@ -129,7 +130,7 @@ export function ExperimentView({ project, api = window.autoresearch, intent = nu
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
   const [creating, setCreating] = useState(false);
-  const [newDefaults, setNewDefaults] = useState<{ paperId?: string; goal?: string } | null>(null);
+  const [newDefaults, setNewDefaults] = useState<{ paperId?: string; goal?: string; code?: string; source?: Experiment["continuedFrom"] } | null>(null);
   // 设想（原 Idea 池）：在左侧列表里，选中时主区域显示设想详情。
   const [ideas, setIdeas] = useState<Idea[]>(project.ideas ?? []);
   const [selectedIdeaId, setSelectedIdeaId] = useState<string | null>(intent?.ideaId ?? null);
@@ -138,6 +139,7 @@ export function ExperimentView({ project, api = window.autoresearch, intent = nu
   const intentRef = useRef<ExperimentIntent | null>(intent);
   const [tab, setTab] = useState<PanelTab>("record");
   const [goalTab, setGoalTab] = useState<GoalTab>("progress");
+  const [reproPanelOpen, setReproPanelOpen] = useState(false);
   const [stageJump, setStageJump] = useState<{ stage: ReproStageId; nonce: number } | null>(null);
   const [focusedJob, setFocusedJob] = useState<string | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
@@ -253,7 +255,7 @@ export function ExperimentView({ project, api = window.autoresearch, intent = nu
 
   const create = async (input: { paperId: string; goal: string; code: string; settings: ExperimentSettings }) => {
     // 新的论文复现用目标模式：实验 agent 先问清楚目标，确认后自己循环执行。
-    const created = await act("create", () => api.createExperiment(project.id, { ...input, mode: "goal" }));
+    const created = await act("create", () => api.createExperiment(project.id, { ...input, mode: "goal", sourceExperimentId: newDefaults?.source?.id }));
     if (!created) return false;
     setSummaries((list) => [{
       id: created.experiment.id, title: created.experiment.title, paperId: created.experiment.paperId, paperTitle: created.experiment.paperTitle,
@@ -267,6 +269,7 @@ export function ExperimentView({ project, api = window.autoresearch, intent = nu
     setTab("record");
     setGoalTab("loop");
     setCreating(false);
+    setNewDefaults(null);
     return true;
   };
 
@@ -285,7 +288,11 @@ export function ExperimentView({ project, api = window.autoresearch, intent = nu
     if (selection.type === "idea") setSelectedIdeaId(selection.id);
     else {
       setSelectedIdeaId(null);
-      if (selection.id !== currentId) setSnapshot(null);
+      if (selection.id !== currentId) {
+        setSnapshot(null);
+        setGoalTab("progress");
+        setTab("record");
+      }
       setCurrentId(selection.id);
     }
   };
@@ -384,6 +391,8 @@ export function ExperimentView({ project, api = window.autoresearch, intent = nu
 
   // “查看日志”统一打开底部终端，切到这个任务。
   const focusJob = (jobId: string) => {
+    const owner = snapshot?.jobs.find((job) => job.id === jobId)?.conversationId;
+    if (owner && experiment?.conversations.some((conversation) => conversation.id === owner)) selectConversation(owner);
     setFocusedJob(jobId);
     setTerminalTab(jobId);
     setTerminalOpen(true);
@@ -401,13 +410,62 @@ export function ExperimentView({ project, api = window.autoresearch, intent = nu
   const showExperiment = !selectedIdea && snapshot;
   const showExperimentPanel = !selectedIdea && Boolean(currentId);
   const designed = experiment ? isDesignedExperiment(experiment) : false;
+  const reproduction = Boolean(experiment && !designed);
+  const goalMode = isGoalExperiment(experiment);
+  const oldReproduction = experiment && reproduction && !goalMode;
+  const canContinueReproduction = oldReproduction && parsedPapers.some((paper) => paper.id === experiment.paperId);
   const budget = experiment?.settings.budget;
   const usage = budgetUsage(jobs);
   const verdict = experiment?.outcome ? verdictLabels[experiment.outcome.verdict] : null;
   const ideaOfExperiment = experiment?.ideaId ? ideas.find((idea) => idea.id === experiment.ideaId) : undefined;
   const nothingYet = !ordered.length && !ideas.length;
+  const inbox = experiment && reproduction ? goalInbox({
+    experiment, jobs, onLoop: (action) => void loopAction(action),
+    onAnswer: (conversation) => { selectConversation(conversation.id); setGoalTab("progress"); setReproPanelOpen(false); },
+    onJob: (job, action) => void jobAction(job, action), onOpenLoop: () => { setGoalTab("loop"); setReproPanelOpen(false); },
+  }) : [];
+  for (const stage of experiment?.stages?.items ?? []) {
+    if (stage.status !== "review" || !reproduction) continue;
+    inbox.push({ id: `review:${stage.id}`, kind: "阶段确认", title: stageName(stage.id), actions: [{ label: "查看阶段", primary: true, run: () => {
+      if (stage.conversationId) selectConversation(stage.conversationId);
+      setGoalTab("progress");
+      setReproPanelOpen(false);
+    } }] });
+  }
+  const panelProps: PanelProps | null = snapshot && {
+    api, projectId: project.id, snapshot, tab, onTab: setTab, focusedJob, onFocusJob: setFocusedJob, busyKey: busy,
+    onJobAction: jobAction, onShowJob: focusJob, onError: setError,
+    onSaveRecord: async (text) => {
+      const saved = await act("record", () => api.saveExperimentRecord(project.id, snapshot.experiment.id, text));
+      if (saved !== null) update(snapshot.experiment.id, { record: saved });
+      return saved !== null;
+    },
+  };
+  const settingsControls = experiment && <>
+    <label className="exp-toggle" title="agent 的沙箱能否联网。后台任务不受这个开关限制。">
+      <input type="checkbox" checked={experiment.settings.network} disabled={busy === "settings"} onChange={(event) => void act("settings", () => api.updateExperimentSettings(project.id, experiment.id, { network: event.target.checked }))} />
+      允许联网
+    </label>
+    <label className="exp-toggle" title="打开时，每个后台任务都需要手动确认。">
+      <input type="checkbox" checked={experiment.settings.approveJobs} disabled={busy === "settings"} onChange={(event) => void act("settings", () => api.updateExperimentSettings(project.id, experiment.id, { approveJobs: event.target.checked }))} />
+      长任务需确认
+    </label>
+  </>;
+  const legacyProgress = experiment && snapshot && <>
+    {experiment.stages ? <div className="exp-stagebox">
+      <StageBar experiment={experiment} activeConversationId={activeConversation?.id ?? ""} busy={busy} onCreateConversation={createConversation}
+        onStartNext={(stageId) => void stageAction(stageId, "start")} onSelect={selectConversation} />
+      {activeConversation?.stageId && <StageHeader key={`stage:${activeConversation.id}`} experiment={experiment} conversation={activeConversation} repro={snapshot.repro} jobs={jobs} busy={busy === "stage"} onAction={stageAction} onShowJob={(job) => focusJob(job.id)} />}
+    </div> : <ConversationTabs conversations={experiment.conversations} activeId={activeConversation?.id ?? ""} onSelect={selectConversation} onCreate={createConversation} busy={busy === "conversation-create"} />}
+    {activeConversation && <Conversation key={`conversation:${activeConversation.id}`} snapshot={snapshot} conversation={activeConversation} busyKey={busy} onJobAction={jobAction} onFocusJob={focusJob} />}
+  </>;
+  const composer = activeConversation && experiment && <Composer key={`composer:${activeConversation.id}`} api={api} conversation={activeConversation} pending={conversationPending} running={conversationRunning} busy={busy === "send" || busy === "stop"}
+    placeholder={goalMode ? activeConversation.id === experiment.conversations[0]?.id ? "给实验 agent 留言，可以粘贴截图、拖入文件" : "在这个旁路对话里提问或讨论" : undefined}
+    queue={goalMode && activeConversation.id === experiment.conversations[0]?.id}
+    onSend={send} onStop={() => void act("stop", () => api.stopExperiment(project.id, experiment.id, activeConversation.id))} />;
+  const showReproPanel = showExperimentPanel && reproduction && reproPanelOpen;
 
-  return <div className={`exp-view ${showExperimentPanel ? "" : "is-empty"}`}>
+  return <div className={`exp-view ${!showExperimentPanel || (reproduction && !showReproPanel) ? "is-empty" : ""} ${showReproPanel ? "has-repro-panel" : ""}`}>
     <ExperimentSidebar
       summaries={summaries}
       ideas={ideas}
@@ -417,10 +475,10 @@ export function ExperimentView({ project, api = window.autoresearch, intent = nu
       onNewIdea={() => setIdeaEditor({ status: "candidate" })}
     />
     <section className="exp-main">
-      {showExperiment && experiment && <header className="exp-header">
+      {showExperiment && experiment && <header className="exp-header" key={experiment.id}>
         <div className="exp-heading">
           <strong title={experiment.title}>{experiment.title}</strong>
-          <span className={`exp-kind ${designed ? "is-designed" : ""}`}>{designed ? "设计实验" : "论文复现"}</span>
+          <span className={`exp-kind ${designed ? "is-designed" : ""}`}>{designed ? "设计实验" : isGoalExperiment(experiment) ? "目标复现" : experiment.stages ? "分阶段复现" : "单会话复现"}</span>
         </div>
         {designed
           ? <>
@@ -428,6 +486,7 @@ export function ExperimentView({ project, api = window.autoresearch, intent = nu
             {experiment.baselineId ? <button type="button" className="exp-link exp-header-link" onClick={() => select({ type: "experiment", id: experiment.baselineId! })}>基线 {experiment.baselineId}</button> : <span className="exp-paper">无基线</span>}
           </>
           : <span className="exp-paper" title={experiment.paperTitle}>论文 <strong>{experiment.paperId}</strong></span>}
+        {experiment.continuedFrom && <button type="button" className="exp-link exp-header-link" title={experiment.continuedFrom.title} onClick={() => select({ type: "experiment", id: experiment.continuedFrom!.id })}>来源实验 {experiment.continuedFrom.id}</button>}
         {isGoalExperiment(experiment) && experiment.loop
           ? <Pill label={loopStatusLabel(experiment.loop)!.label} tone={loopStatusLabel(experiment.loop)!.tone as Tone} />
           : <Pill {...experimentStatus(experiment.stages && activeConversation ? activeConversation : experiment, pending, running)} />}
@@ -437,15 +496,15 @@ export function ExperimentView({ project, api = window.autoresearch, intent = nu
           预算 {budget.maxJobs ? `${usage.jobs}/${budget.maxJobs} 个任务` : ""}{budget.maxJobs && budget.maxHours ? " · " : ""}{budget.maxHours ? `${usage.hours.toFixed(1)}/${budget.maxHours} 小时` : ""}
         </span>}
         <span className="exp-header-spacer" />
-        <label className="exp-toggle" title="agent 的沙箱能否联网。后台任务不受这个开关限制。">
-          <input type="checkbox" checked={experiment.settings.network} disabled={busy === "settings"} onChange={(event) => void act("settings", () => api.updateExperimentSettings(project.id, experiment.id, { network: event.target.checked }))} />
-          允许联网
-        </label>
-        <label className="exp-toggle" title="后台任务在沙箱外运行。打开时，每个后台任务都要你点“开始运行”。">
-          <input type="checkbox" checked={experiment.settings.approveJobs} disabled={busy === "settings"} onChange={(event) => void act("settings", () => api.updateExperimentSettings(project.id, experiment.id, { approveJobs: event.target.checked }))} />
-          长任务需确认
-        </label>
-        {!designed && <button type="button" className="button button--small" onClick={() => setIdeaEditor({ status: "candidate", baselineId: experiment.id, paperIds: [experiment.paperId] })}><Lightbulb size={13} />基于此提出设想</button>}
+        {reproduction ? <div className="exp-repro-actions">
+          <button type="button" className={`button button--small exp-inbox-button${inbox.length ? " has-items" : ""}`} aria-expanded={showReproPanel} aria-controls={showReproPanel ? "experiment-inbox" : undefined} onClick={() => setReproPanelOpen((open) => !open)}>
+            {inbox.length > 0 && <span className="goal-count">{inbox.length}</span>}需要你处理
+          </button>
+          <details className="exp-run-settings">
+            <summary className="button button--small"><Settings size={13} />运行设置</summary>
+            <div>{settingsControls}<button type="button" className="button button--small" onClick={() => setIdeaEditor({ status: "candidate", baselineId: experiment.id, paperIds: [experiment.paperId] })}><Lightbulb size={13} />基于此提出设想</button></div>
+          </details>
+        </div> : settingsControls}
       </header>}
 
       {error && !creating && !ideaEditor && !designFor && <div className="exp-banner" role="alert"><CircleAlert size={14} /><span>{error}</span><button type="button" onClick={() => setError("")}>知道了</button></div>}
@@ -464,61 +523,36 @@ export function ExperimentView({ project, api = window.autoresearch, intent = nu
         : nothingYet ? <ExperimentEmpty papers={parsedPapers.length} onCreate={() => setCreating(true)} onNewIdea={() => setIdeaEditor({ status: "candidate" })} />
         : !currentId ? <div className="exp-loading">从左侧选一个设想或实验。</div>
         : !snapshot ? <div className="exp-loading"><LoaderCircle className="spin" size={16} />正在打开实验</div>
-        : experiment && isGoalExperiment(experiment) ? <>
+        : experiment && reproduction ? <>
           <GoalTabs tab={goalTab} onTab={setGoalTab} />
-          <div className="goal-body">
-            {goalTab === "progress" && <GoalProgress snapshot={snapshot} activeConversationId={activeConversation?.id ?? ""} busy={busy === "conversation-create"}
+          <div className="goal-body" role="tabpanel" aria-label={goalTab === "samples" ? "样本" : undefined}>
+            {goalTab === "progress" && (goalMode ? <GoalProgress snapshot={snapshot} activeConversationId={activeConversation?.id ?? ""} busy={busy === "conversation-create"}
               onSelectConversation={selectConversation} onCreateConversation={createConversation}
               onJumpStage={(stage) => setStageJump({ stage, nonce: Date.now() })}
-              stream={activeConversation && <Conversation key={`conversation:${activeConversation.id}`} snapshot={snapshot} conversation={activeConversation} busyKey={busy} onJobAction={jobAction} onFocusJob={focusJob} dividers={activeConversation.id === experiment.conversations[0]?.id} jump={stageJump} />} />}
-            {goalTab === "loop" && <div className="goal-scroll"><GoalLoopView experiment={experiment} repro={snapshot.repro} busy={busy === "loop"} onAction={loopAction} /></div>}
-            {goalTab === "results" && <div className="goal-scroll"><GoalResults snapshot={snapshot} onOpenRecord={() => void api.openExperimentPath(project.id, experiment.id, "REPRO.md").catch((reason) => setError(cleanError(reason)))} /></div>}
-            {goalTab === "files" && <GoalFiles api={api} projectId={project.id} snapshot={snapshot} onError={setError} onShowJob={focusJob} />}
+              stream={activeConversation && <Conversation key={`conversation:${activeConversation.id}`} snapshot={snapshot} conversation={activeConversation} busyKey={busy} onJobAction={jobAction} onFocusJob={focusJob} dividers={activeConversation.id === experiment.conversations[0]?.id} jump={stageJump} />} />
+              : <div className="exp-legacy-progress">{legacyProgress}</div>)}
+            {goalTab === "loop" && <div className="goal-scroll">{goalMode ? <GoalLoopView experiment={experiment} repro={snapshot.repro} busy={busy === "loop"} onAction={loopAction} />
+              : <section className="exp-repro-content">
+                <h3>{experiment.stages ? "分阶段复现" : "单会话复现"}</h3>
+                <p className="exp-muted">这个实验沿用创建时的流程。对话和任务在「进展」里继续。要使用目标循环，可以基于原论文新建一个目标实验。</p>
+                <button type="button" className="button button--small" disabled={!canContinueReproduction} title={canContinueReproduction ? undefined : "请先在文献分析里解析原论文"} onClick={() => {
+                  setNewDefaults({ paperId: experiment.paperId, goal: experiment.goal, code: experiment.code, source: { id: experiment.id, title: experiment.title } });
+                  setCreating(true);
+                }}><Plus size={13} />新建目标续做</button>
+              </section>}</div>}
+            {goalTab === "samples" && <ExperimentSamples key={experiment.id} api={api} projectId={project.id} experimentId={experiment.id} />}
+            {goalTab === "results" && <div className="goal-scroll">{goalMode ? <GoalResults snapshot={snapshot} onOpenRecord={() => void api.openExperimentPath(project.id, experiment.id, "REPRO.md").catch((reason) => setError(cleanError(reason)))} />
+              : panelProps && <div className="exp-repro-content"><RecordTab key={experiment.id} {...panelProps} /></div>}</div>}
+            {goalTab === "files" && <GoalFiles key={experiment.id} api={api} projectId={project.id} snapshot={snapshot} onError={setError} onShowJob={focusJob} />}
           </div>
-          {activeConversation && <Composer key={`composer:${activeConversation.id}`} api={api} conversation={activeConversation} pending={conversationPending} running={conversationRunning} busy={busy === "send" || busy === "stop"}
-            placeholder={activeConversation.id === experiment.conversations[0]?.id ? "给实验 agent 留言，可以粘贴截图、拖入文件" : "在这个旁路对话里提问或讨论"}
-            queue={activeConversation.id === experiment.conversations[0]?.id}
-            onSend={send} onStop={() => void act("stop", () => api.stopExperiment(project.id, snapshot.experiment.id, activeConversation.id))} />}
+          {composer}
         </>
-        : <>
-          {experiment?.stages ? <div className="exp-stagebox">
-            <StageBar experiment={experiment} activeConversationId={activeConversation?.id ?? ""} busy={busy} onCreateConversation={createConversation}
-              onStartNext={(stageId) => void stageAction(stageId, "start")}
-              onSelect={(conversationId) => {
-                if (currentId) setActiveConversationByExperiment((current) => ({ ...current, [currentId]: conversationId }));
-                setTerminalTab("agent");
-              }} />
-            {activeConversation?.stageId && <StageHeader key={`stage:${activeConversation.id}`} experiment={experiment} conversation={activeConversation} repro={snapshot.repro} busy={busy === "stage"} onAction={stageAction} />}
-          </div> : <ConversationTabs conversations={experiment?.conversations ?? []} activeId={activeConversation?.id ?? ""} onSelect={(conversationId) => {
-            if (currentId) setActiveConversationByExperiment((current) => ({ ...current, [currentId]: conversationId }));
-            setTerminalTab("agent");
-          }} onCreate={createConversation} busy={busy === "conversation-create"} />}
-          {activeConversation && <Conversation key={`conversation:${activeConversation.id}`} snapshot={snapshot} conversation={activeConversation} busyKey={busy} onJobAction={jobAction} onFocusJob={focusJob} />}
-          {activeConversation && <Composer key={`composer:${activeConversation.id}`} api={api} conversation={activeConversation} pending={conversationPending} running={conversationRunning} busy={busy === "send" || busy === "stop"} onSend={send} onStop={() => void act("stop", () => api.stopExperiment(project.id, snapshot.experiment.id, activeConversation.id))} />}
-        </>}
+        : <>{legacyProgress}{composer}</>}
     </section>
 
-    {showExperimentPanel && (snapshot && isGoalExperiment(snapshot.experiment) ? <GoalAside snapshot={snapshot} onShowJob={focusJob} inbox={goalInbox({
-      experiment: snapshot.experiment, jobs,
-      onLoop: (action) => void loopAction(action),
-      onAnswer: (conversation) => selectConversation(conversation.id),
-      onJob: (job, action) => void jobAction(job, action),
-      onOpenLoop: () => setGoalTab("loop"),
-    })} /> : snapshot ? <ExperimentPanel
-      key={snapshot.experiment.id}
-      api={api}
-      projectId={project.id}
-      snapshot={snapshot}
-      tab={tab}
-      onTab={setTab}
-      focusedJob={focusedJob}
-      onFocusJob={setFocusedJob}
-      busyKey={busy}
-      onJobAction={jobAction}
-      onSaveRecord={async (text) => { const saved = await act("record", () => api.saveExperimentRecord(project.id, snapshot.experiment.id, text)); if (saved !== null) update(snapshot.experiment.id, { record: saved }); return saved !== null; }}
-      onShowJob={focusJob}
-      onError={setError}
-    /> : <aside className="exp-panel exp-panel-loading"><LoaderCircle className="spin" size={15} /><span>正在加载实验侧栏</span></aside>)}
+    {showExperimentPanel && (reproduction ? showReproPanel && panelProps && <GoalAside key={panelProps.snapshot.experiment.id} snapshot={panelProps.snapshot} inbox={inbox} onShowJob={focusJob} onClose={() => setReproPanelOpen(false)} jobHistory={<JobsTab {...panelProps} />} />
+      : panelProps ? <ExperimentPanel key={panelProps.snapshot.experiment.id} {...panelProps} />
+      : <aside className="exp-panel exp-panel-loading"><LoaderCircle className="spin" size={15} /><span>正在加载实验侧栏</span></aside>)}
 
     {showExperiment && snapshot && <TerminalDock
       key={`terminal-${snapshot.experiment.id}-${activeConversation?.id ?? "main"}`}
@@ -537,7 +571,7 @@ export function ExperimentView({ project, api = window.autoresearch, intent = nu
 
     {ideaEditor && <IdeaEditorModal idea={ideaEditor} summaries={summaries} papers={project.papers} busy={busy === "idea"} error={busy ? "" : error} onClose={() => setIdeaEditor(null)} onSave={saveIdea} />}
     {designFor && <DesignedExperimentModal idea={designFor} summaries={summaries} papers={project.papers} busy={busy === "create-designed"} error={busy ? "" : error} onClose={() => setDesignFor(null)} onCreate={createDesigned} />}
-    {creating && <NewExperimentModal papers={parsedPapers} initialPaperId={newDefaults?.paperId} initialGoal={newDefaults?.goal} busy={busy === "create"} error={busy ? "" : error} onClose={() => { setCreating(false); setNewDefaults(null); }} onCreate={create} />}
+    {creating && <NewExperimentModal papers={newDefaults?.source ? parsedPapers.filter((paper) => paper.id === newDefaults.paperId) : parsedPapers} initialPaperId={newDefaults?.paperId} initialGoal={newDefaults?.goal} initialCode={newDefaults?.code} source={newDefaults?.source} busy={busy === "create"} error={busy ? "" : error} onClose={() => { setCreating(false); setNewDefaults(null); }} onCreate={create} />}
     {activeConversation?.pendingQuestion && <AgentQuestionDialog
       key={`${activeConversation.id}:${activeConversation.pendingQuestion.requestId}`}
       question={activeConversation.pendingQuestion}
@@ -915,7 +949,7 @@ function FileNode({ node, onOpen }: { node: ExperimentFileNode; onOpen: (path: s
 
 // ---------- 新建 ----------
 
-function NewExperimentModal({ papers, initialPaperId, initialGoal, busy, error, onClose, onCreate }: { papers: Paper[]; initialPaperId?: string; initialGoal?: string; busy: boolean; error: string; onClose: () => void; onCreate: (input: { paperId: string; goal: string; code: string; settings: ExperimentSettings }) => Promise<boolean> }) {
+function NewExperimentModal({ papers, initialPaperId, initialGoal, initialCode, source, busy, error, onClose, onCreate }: { papers: Paper[]; initialPaperId?: string; initialGoal?: string; initialCode?: string; source?: Experiment["continuedFrom"]; busy: boolean; error: string; onClose: () => void; onCreate: (input: { paperId: string; goal: string; code: string; settings: ExperimentSettings }) => Promise<boolean> }) {
   const [network, setNetwork] = useState(true);
   const [approveJobs, setApproveJobs] = useState(true);
   const submit = (event: FormEvent<HTMLFormElement>) => {
@@ -928,11 +962,12 @@ function NewExperimentModal({ papers, initialPaperId, initialGoal, busy, error, 
       settings: { network, approveJobs },
     });
   };
-  return <Modal title="新建实验" onClose={onClose}>
+  return <Modal title={source ? "新建目标续做" : "新建实验"} onClose={onClose}>
     {!papers.length ? <div className="exp-modal-empty">
       <p>还没有可用的论文。先在“文献分析”里导入论文，解析完成后再新建实验。</p>
       <div className="modal-actions"><button className="button" onClick={onClose}>知道了</button></div>
     </div> : <form className="form-stack exp-new" onSubmit={submit}>
+      {source && <p className="exp-muted">来源 {source.title}（{source.id}）。新实验会先核查旧证据，再请你确认要继续做的目标。</p>}
       <label>论文
         <select name="paperId" defaultValue={papers.some((paper) => paper.id === initialPaperId) ? initialPaperId : papers[0].id}>{papers.map((paper) => <option key={paper.id} value={paper.id}>{paper.id} · {paper.title}</option>)}</select>
       </label>
@@ -941,7 +976,7 @@ function NewExperimentModal({ papers, initialPaperId, initialGoal, busy, error, 
         <small>写一句话就够。实验 agent 先读论文和代码，把拿不准的地方问你，写成目标等你确认；确认后它自己一轮一轮做，直到平台核对目标达成。</small>
       </label>
       <label>代码（可选）
-        <input name="code" maxLength={1000} placeholder="仓库地址或本地路径；留空则由 agent 从论文里找" />
+        <input name="code" maxLength={1000} defaultValue={initialCode} placeholder="仓库地址或本地路径；留空则由 agent 从论文里找" />
       </label>
       <label className="exp-check"><input type="checkbox" checked={network} onChange={(event) => setNetwork(event.target.checked)} /><span><strong>允许联网</strong><small>安装依赖、下载代码和数据集时需要。</small></span></label>
       <label className="exp-check"><input type="checkbox" checked={approveJobs} onChange={(event) => setApproveJobs(event.target.checked)} /><span><strong>长任务开始前需要我确认</strong><small>长任务在沙箱外运行，比如训练和完整评测。</small></span></label>

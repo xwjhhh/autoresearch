@@ -179,6 +179,45 @@ test("分阶段复现：每个阶段一个会话，按完成条件推进，只�
   }
 });
 
+test("比对归档在其他阶段的任务结束并重新核对条件后才能验收", async () => {
+  const ctx = await setup({});
+  try {
+    await ctx.lab.create(projectId, { paperId: "paper_001", goal: "核对表 2" });
+    await waitFor(() => ctx.idle("target"));
+    const entry = await ctx.lab.entry(projectId, "exp_001");
+    const report = entry.experiment.stages.items.find((item) => item.id === "report");
+    const primary = entry.experiment.conversations[0];
+    const review = { ...structuredClone(primary), id: "conv_report", stageId: "report" };
+    entry.experiment.conversations.push(review);
+    report.conversationId = review.id;
+    for (const item of entry.experiment.stages.items) item.status = item === report ? "review" : "done";
+    entry.repro.targets.push({ id: "T1", name: "准确率", paper: 62.8 });
+    entry.repro.deviations.push({ target: "T1", what: "权重缺失", why: "作者未发布", impact: "保留偏差" });
+    entry.repro.conclusion = { text: "复算已完成。" };
+    entry.repro.stages.report = { summary: "复核结束。" };
+    const waitingJob = { id: "job_001", name: "训练评测", status: "pending", conversationId: primary.id };
+    entry.jobs.set(waitingJob.id, waitingJob);
+    const accept = () => ctx.lab.stageAction(projectId, "exp_001", "report", "confirm");
+    await assert.rejects(accept(), /未结束的后台任务：job_001/);
+    waitingJob.status = "running";
+    await assert.rejects(accept(), /未结束的后台任务：job_001/);
+    waitingJob.status = "rejected";
+    await assert.rejects(accept(), /有一键重跑脚本/);
+    assert.equal(report.status, "review");
+    await writeFile(join(entry.workspace, "reproduce.ps1"), 'Write-Output "ok"\n');
+    const result = { target: "T1", verified: true, value: 62.8, valueText: "62.8", file: "eval.json", key: "score", job: waitingJob.id };
+    entry.repro.results.push(result);
+    waitingJob.status = "done";
+    await assert.rejects(accept(), /T1 的验收证据需要重新核对.*eval\.json/);
+    await writeFile(join(entry.workspace, "eval.json"), '{"score":62.8}\n');
+    await accept();
+    assert.equal(report.status, "done");
+  } finally {
+    await ctx.lab.stopAll();
+    await rm(ctx.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test("重新打开已完成的阶段：后面的阶段回到未开始，原会话带着意见继续", async () => {
   const ctx = await setup({
     定目标: [

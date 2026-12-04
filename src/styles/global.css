@@ -30,7 +30,8 @@ button:disabled { cursor: not-allowed !important; opacity: .58; }
 
 .app-shell { display: grid; grid-template-columns: 244px minmax(520px, 1fr); height: 100%; background: var(--canvas); }
 .app-shell.is-empty .main-column { grid-column: 2 / -1; }
-.sidebar { display: flex; flex-direction: column; min-width: 0; padding: 17px 12px 12px; color: #eaf0ee; background: var(--sidebar); border-right: 1px solid #26383b; }
+.sidebar { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; scrollbar-width: thin; scrollbar-color: #45635f transparent; padding: 17px 12px 12px; color: #eaf0ee; background: var(--sidebar); border-right: 1px solid #26383b; }
+.sidebar > * { flex-shrink: 0; }
 .brand-row { height: 32px; display: flex; align-items: center; gap: 10px; padding: 0 8px; margin-bottom: 18px; }
 .brand-mark { width: 22px; height: 22px; position: relative; display: flex; align-items: end; justify-content: center; gap: 2px; padding: 4px; border: 1px solid #568d7f; border-radius: 6px; background: #203b3a; }
 .brand-mark span { width: 3px; border-radius: 3px; background: #77b6a4; }

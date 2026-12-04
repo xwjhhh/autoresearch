@@ -48,6 +48,35 @@ async function setup(turns) {
   return { root, lab, calls, record: helper("record.mjs"), run: (options, name, command) => helper("run.mjs")(options, name, "--", command), get, idle };
 }
 
+test("目标续做引用旧实验，创建独立目标和会话", async () => {
+  const ctx = await setup([]);
+  try {
+    const old = await ctx.lab.create(projectId, { paperId: "paper_001", goal: "核对表 8", mode: "free" });
+    await waitFor(ctx.idle);
+    const original = await ctx.get();
+    const source = await ctx.lab.entry(projectId, old.experiment.id);
+    const sourceExperimentPath = join(source.root, "experiment.json");
+    const saved = await readFile(sourceExperimentPath, "utf8");
+    await assert.rejects(ctx.lab.create(projectId, { paperId: "paper_002", goal: "续做", mode: "goal", sourceExperimentId: old.experiment.id }), /同一篇论文/);
+
+    const next = await ctx.lab.create(projectId, { paperId: "paper_001", goal: "续做", mode: "goal", sourceExperimentId: old.experiment.id });
+    assert.notEqual(next.experiment.id, old.experiment.id);
+    assert.equal(next.experiment.mode, "goal");
+    assert.deepEqual(next.experiment.continuedFrom, { id: old.experiment.id, title: old.experiment.title });
+    assert.notEqual(next.experiment.conversations[0].id, old.experiment.conversations[0].id);
+    assert.deepEqual(next.repro.targets, []);
+    assert.deepEqual(next.jobs, []);
+    await waitFor(() => ctx.calls.length === 2);
+    assert.ok(ctx.calls[1].prompt.includes(source.workspace));
+    assert.match(ctx.calls[1].prompt, /只读核查来源工作区/);
+    assert.deepEqual((await ctx.get()).events, original.events);
+    assert.equal(await readFile(sourceExperimentPath, "utf8"), saved);
+  } finally {
+    await ctx.lab.stopAll();
+    await rm(ctx.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test("目标模式：先问清楚目标，确认后一轮一轮做，等任务时不空转，平台核对通过才算完成", async () => {
   const ctx = await setup([
     // 第 1 轮：问清楚目标，登记目标数字和目标。

@@ -42,6 +42,8 @@ contextBridge.exposeInMainWorld("autoresearch", {
   saveExperimentRecord: (projectId, experimentId, text) => invoke("experiment:record", { projectId, experimentId, text }),
   experimentStageAction: (projectId, experimentId, stageId, action, text) => invoke("experiment:stage", { projectId, experimentId, stageId, action, text }),
   listExperimentFiles: (projectId, experimentId) => invoke("experiment:files", { projectId, experimentId }),
+  listExperimentSampleArtifacts: (projectId, experimentId) => invoke("experiment:sample-artifacts", { projectId, experimentId }),
+  readExperimentSampleArtifact: (projectId, experimentId, path, selection) => invoke("experiment:sample-artifact", { projectId, experimentId, path, selection }),
   readExperimentDiff: (projectId, experimentId) => invoke("experiment:diff", { projectId, experimentId }),
   openExperimentPath: (projectId, experimentId, path) => invoke("experiment:open", { projectId, experimentId, path }),
   experimentLoopAction: (projectId, experimentId, action, input) => invoke("experiment:loop", { projectId, experimentId, action, input }),
