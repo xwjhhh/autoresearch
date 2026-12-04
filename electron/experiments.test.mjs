@@ -148,7 +148,7 @@ test("实验会话使用独立 Codex thread，可并行运行且停止彼此隔�
   } finally {
     for (const release of gates) release();
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -200,7 +200,7 @@ test("旧实验会自动更新运行入口，次会话任务和结果通知留�
     assert.ok(!completed.events.some((event) => event.type === "agent" && event.text === "次会话已提交任务" && event.conversationId === primaryId));
   } finally {
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -225,7 +225,7 @@ test("旧实验迁移后保留原 Codex thread 与聊天历史", async () => {
     assert.equal(snapshot.events[0].conversationId, snapshot.experiment.conversations[0].id);
   } finally {
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -255,7 +255,7 @@ test("Windows 执行器初始化失败时结束本轮，避免反复换命令重
     assert.ok(snapshot.events.some((event) => event.type === "error" && event.text.includes("命令尚未运行")));
   } finally {
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -333,7 +333,7 @@ test("只在 Codex 回合结束后显示最终答复并开放下一条消息", a
   } finally {
     finishTurn();
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -375,7 +375,7 @@ test("上游限流等待保留工作状态、原线程和历史，恢复后提�
   } finally {
     release();
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -423,7 +423,7 @@ test("结构化问题会暂停界面并在同一 Codex 回合收到答案", asyn
     assert.ok(done.events.some((event) => event.type === "user" && event.text.includes("单条完整链")));
   } finally {
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -468,7 +468,7 @@ test("应用重启后仍显示未回答问题，答案会通过原线程继续",
     assert.equal((await resumed.get(projectId, "exp_001")).experiment.pendingQuestion, null);
   } finally {
     await first.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -505,7 +505,7 @@ test("新建实验会准备工作目录、启动第一轮，并记录 agent 的�
     assert.deepEqual((await lab.list(projectId)).map((item) => item.id), ["exp_001"]);
   } finally {
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -530,7 +530,7 @@ test("旧版 Experiments/exp_NNN 目录仍可读取和恢复", async () => {
   } finally {
     await first.stopAll();
     await resumed?.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -552,7 +552,7 @@ test("恢复早期实验时补建缺失的课题依赖申请脚本", async () =>
   } finally {
     await first.stopAll();
     await resumed?.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -584,7 +584,7 @@ test("恢复早期实验时补建缺失的提问 MCP 脚本和通信目录", asy
   } finally {
     await first.stopAll();
     await resumed?.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -621,7 +621,7 @@ test("agent 提交的长任务等研究者批准后运行，结束后自动唤�
     assert.match(await lab.readJobLog(projectId, "exp_001", pending.id), /hello-from-job/);
   } finally {
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -647,7 +647,7 @@ test("关闭确认时任务直接运行；研究者可以停止它，停止不�
     assert.equal(ctx.calls.length, 1);
   } finally {
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -672,7 +672,7 @@ test("无效的任务请求会被忽略，并让 agent 修正", async () => {
     assert.ok(snapshot.events.some((event) => event.type === "system" && event.text.includes("忽略了一个后台任务请求")));
   } finally {
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -704,7 +704,7 @@ test("agent 工作时不能再发消息；停止后可以继续，未送达的�
     assert.ok(snapshot.events.some((event) => event.text === "已停止 agent 这一轮。"));
   } finally {
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -734,7 +734,7 @@ test("应用重启后，关闭期间结束的任务会被收尾并唤醒 agent",
     assert.ok(snapshot.events.some((event) => event.text?.includes("应用关闭时 agent 这一轮被中断")));
   } finally {
     await second.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -757,7 +757,7 @@ test("只能打开实验工作目录里的文件；文件列表跳过虚拟环�
     assert.ok(files.find((node) => node.name === "paper").children.some((node) => node.name === "paper.md"));
   } finally {
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -782,7 +782,7 @@ test("连续自动唤醒八次后暂停，研究者消息重置计数且保留�
     assert.equal(snapshot.experiment.autoWakes, 0);
     assert.match(ctx.calls[9].prompt, /任务名字无效/);
     assert.match(ctx.calls[9].prompt, /重新读取 AGENTS\.md/);
-  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true }); }
+  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test("每轮动态注入执行设置，尊重已有授权且不覆盖 AGENTS.md", async () => {
@@ -808,7 +808,7 @@ test("每轮动态注入执行设置，尊重已有授权且不覆盖 AGENTS.md"
     assert.match(ctx.calls[1].prompt, /持续接续未开启/);
     assert.match(ctx.calls[1].prompt, /python -X utf8/);
     assert.equal(await readFile(join(entry.workspace, "AGENTS.md"), "utf8"), "# 我的实验规则\n保留自定义说明");
-  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true }); }
+  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test("开启自动运行会启动待确认任务，之后提交不再逐项确认", async () => {
@@ -832,7 +832,7 @@ test("开启自动运行会启动待确认任务，之后提交不再逐项确�
     assert.equal(snapshot.experiment.settings.approveJobs, false);
     assert.match(ctx.calls[2].prompt, /auto-next-ok/);
     assert.equal(snapshot.experiment.autoWakes, 2);
-  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true }); }
+  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test("持续模式成功任务超过八轮仍接续，重启后保留设置和计数", async () => {
@@ -862,7 +862,7 @@ test("持续模式成功任务超过八轮仍接续，重启后保留设置和�
     assert.equal(restored.experiment.settings.approveJobs, false);
     assert.equal(restored.experiment.autoWakes, 9);
     assert.equal(ctx.calls.length, 10);
-  } finally { await lab.stopAll(); await resumed?.stopAll(); await rm(ctx.root(), { recursive: true, force: true }); }
+  } finally { await lab.stopAll(); await resumed?.stopAll(); await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test("自动模式把失败结果交回同一会话修正，成功后继续下一步", async () => {
@@ -887,7 +887,7 @@ test("自动模式把失败结果交回同一会话修正，成功后继续下�
     assert.equal(snapshot.experiment.autoWakeStalls, 0);
     assert.equal(ctx.calls[2].options.threadId, "thread-retry");
     assert.match(ctx.calls[2].prompt, /fixed-smoke/);
-  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true }); }
+  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test("旧实验保留审批与八次暂停，显式开启持续接续后处理保留的结果", async () => {
@@ -918,7 +918,7 @@ test("旧实验保留审批与八次暂停，显式开启持续接续后处理�
     assert.match(ctx.calls[1].prompt, /保留的任务结果/);
     assert.match(ctx.calls[1].prompt, /持续接续已开启/);
     assert.equal((await resumed.get(projectId, "exp_001")).experiment.settings.approveJobs, true);
-  } finally { await first.stopAll(); await resumed?.stopAll(); await rm(ctx.root(), { recursive: true, force: true }); }
+  } finally { await first.stopAll(); await resumed?.stopAll(); await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test("持续模式连续无效请求暂停，消息重置计数；重投成功通知不会无限重试", async () => {
@@ -937,7 +937,7 @@ test("持续模式连续无效请求暂停，消息重置计数；重投成功�
     await lab.send(projectId, "exp_001", "继续");
     await waitFor(async () => ctx.calls.length === 10 && (await lab.get(projectId, "exp_001")).experiment.agent === "idle");
     assert.equal(entry.experiment.autoWakeStalls, 0);
-  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true }); }
+  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 
   const failures = setup({ turns: [async () => ({}), ...Array.from({ length: 9 }, () => async () => { throw new Error("temporary agent failure"); })] });
   const failingLab = await failures.make();
@@ -975,7 +975,7 @@ test("等待回答和手动停止期间，自动模式不启动待运行任务�
     await lab.send(projectId, "exp_001", "继续");
     await waitFor(async () => { const state = await lab.get(projectId, "exp_001"); return state.jobs[0].status === "done" && state.experiment.agent === "idle"; });
     assert.ok(ctx.calls.length >= 2);
-  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true }); }
+  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test("Electron Node 后台任务在服务关闭后继续运行，重启后回传同一会话", async () => {
@@ -1011,7 +1011,7 @@ test("Electron Node 后台任务在服务关闭后继续运行，重启后回传
   } finally {
     await first.stopAll();
     await second?.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1027,7 +1027,7 @@ test("任务工作目录的符号链接或 Windows junction 不能越过实验�
     await symlink(outside, join(entry.workspace, "escape"), process.platform === "win32" ? "junction" : "dir");
     assert.match(await lab.validateRequest(entry, { name: "escape", command: "echo x", cwd: "escape" }), /不在实验目录内/);
     await assert.rejects(lab.resolvePath(projectId, "exp_001", "escape"), /只能打开/);
-  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true }); }
+  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test("失败的 agent 回合不会丢失尚未送达的设置通知", async () => {
@@ -1043,7 +1043,7 @@ test("失败的 agent 回合不会丢失尚未送达的设置通知", async () =
     await lab.send(projectId, "exp_001", "重试");
     await waitFor(async () => ctx.calls.length === 3 && (await lab.get(projectId, "exp_001")).experiment.agent === "idle");
     assert.match(ctx.calls[2].prompt, /允许联网：关/);
-  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true }); }
+  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test("重开应用时接回旧版误报丢失的任务，阻止换命令重跑并继续核对进程", async () => {
@@ -1103,7 +1103,7 @@ test("重开应用时接回旧版误报丢失的任务，阻止换命令重跑�
   } finally {
     await first.stopAll();
     await reopened?.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1131,7 +1131,7 @@ test("Windows 后台任务把 PowerShell 错误记录为失败", { skip: process
     const job = await waitFor(async () => (await lab.get(projectId, "exp_001")).jobs.find((item) => item.status === "failed"));
     assert.equal(job.exitCode, 1);
     assert.match(await lab.readJobLog(projectId, "exp_001", job.id), /missing-experiment-input-827166/);
-  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true }); }
+  } finally { await lab.stopAll(); await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test("日志最后一行：去掉颜色码，进度条只取最后一次刷新，跳过结束标记", () => {
@@ -1182,7 +1182,7 @@ test("手动运行的命令直接执行、可增量读日志；默认不唤醒 a
     assert.match(ctx.calls[1].prompt, new RegExp(`研究者手动运行的命令（${notified.id}）`));
   } finally {
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1231,7 +1231,7 @@ test("只能清理已结束后台任务的日志文件，并保留任务记录",
   } finally {
     await lab.stopAll();
     await reopened?.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1258,7 +1258,7 @@ test("日志目录已被手动删除时仍可清理终端任务标签", async ()
     assert.equal((await lab.get(projectId, "exp_001")).jobs[0].status, "done", "任务摘要仍保留");
   } finally {
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1287,7 +1287,7 @@ test("agent 正在执行的短命令实时推给界面，结束后清空", async
     assert.ok(snapshot.events.some((event) => event.type === "command" && /Successfully installed/.test(event.output)));
   } finally {
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1310,7 +1310,7 @@ test("agent 不能把请求伪装成手动命令来绕过任务确认", async ()
     assert.equal(snapshot.jobs[0].runnerPid, undefined);
   } finally {
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1334,7 +1334,7 @@ test("agent 命令未发结束事件就报错时，仍清空终端实时状态",
     assert.ok(ctx.updates.some((update) => update.live === null));
   } finally {
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1369,7 +1369,7 @@ test("大日志首次只取末尾 512KB，截断后从头重读并在文件删�
     assert.equal(removed.bytes.length, 0);
   } finally {
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1399,6 +1399,6 @@ test("在实验工作目录打开系统 PowerShell 窗口，不能打开到实�
     await assert.rejects(lab.openTerminal(projectId, "exp_001"), /打不开终端/);
   } finally {
     await lab.stopAll();
-    await rm(ctx.root(), { recursive: true, force: true });
+    await rm(ctx.root(), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

@@ -175,7 +175,7 @@ test("分阶段复现：每个阶段一个会话，按完成条件推进，只�
     assert.deepEqual((await ctx.lab.list(projectId))[0].stage, { id: "train", index: 6, title: "训练复现", status: "active" });
   } finally {
     await ctx.lab.stopAll();
-    await rm(ctx.root, { recursive: true, force: true });
+    await rm(ctx.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -251,7 +251,7 @@ test("重新打开已完成的阶段：后面的阶段回到未开始，原会�
     assert.match((await ctx.get()).record, /> 研究者备注：MBPP 用 sanitized 版本/);
   } finally {
     await ctx.lab.stopAll();
-    await rm(ctx.root, { recursive: true, force: true });
+    await rm(ctx.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 

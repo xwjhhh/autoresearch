@@ -165,7 +165,7 @@ test("目标模式：先问清楚目标，确认后一轮一轮做，等任务�
     assert.match(await readFile(join(workspace, "REPRO.md"), "utf8"), /论文 1 · AgentAbstain × 配对评测集/);
   } finally {
     await ctx.lab.stopAll();
-    await rm(ctx.root, { recursive: true, force: true });
+    await rm(ctx.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -218,7 +218,7 @@ test("目标模式：连续两轮没有进展就停下找研究者；暂停后�
     assert.equal(ctx.calls.length, 7);
   } finally {
     await ctx.lab.stopAll();
-    await rm(ctx.root, { recursive: true, force: true });
+    await rm(ctx.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -255,7 +255,7 @@ test("目标模式：平台通知等后台任务确认，上一轮出错时也�
     assert.equal(ctx.calls.length, 3);
   } finally {
     await ctx.lab.stopAll();
-    await rm(ctx.root, { recursive: true, force: true });
+    await rm(ctx.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -312,7 +312,7 @@ test("目标模式：实验 agent 工作时发的消息排队，这一轮结束�
   } finally {
     release();
     await ctx.lab.stopAll();
-    await rm(ctx.root, { recursive: true, force: true });
+    await rm(ctx.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -344,6 +344,6 @@ test("文件管理器：按文件夹列出、预览、新建和改名，平台�
     assert.ok((await ctx.lab.listDirectory(projectId, "exp_001", ".ar/logs")).path === ".ar/logs", "日志文件夹可以直接打开");
   } finally {
     await ctx.lab.stopAll();
-    await rm(ctx.root, { recursive: true, force: true });
+    await rm(ctx.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
